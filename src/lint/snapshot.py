@@ -190,6 +190,41 @@ def inventory(root, profile, edited_at=None, workers=1, other=None):
     return dict(files=len(records), bytes=size, digest=h.hexdigest()), ids
 
 
+def native_inventory(tool, root, profile, edited_at=None, workers=1, need_ids=True):
+    """Run the same inventory in Blink itself, or return None if it has no engine.
+
+    The child uses this many threads and shares no interpreter lock with a
+    second pass here. Every check and the digest are those of inventory().
+    """
+    require(type(workers) is int and 1 <= workers <= 4, "unexpected worker count")
+    if (sys.getfilesystemencoding().lower() not in ("utf-8", "utf8")
+            or sys.getfilesystemencodeerrors() != "surrogateescape"):
+        # The native engine sorts names by UTF-8 surrogateescape; defer to Python
+        # if this process uses a different filesystem codec or error handler.
+        return None
+    child = subprocess.run([tool, "__blink-internal-inventory", str(workers), str(root), profile,
+                            "none" if edited_at is None else str(edited_at),
+                            "ids" if need_ids else "no-ids"],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
+    if child.returncode == 4:
+        # Blink has no engine for this processor. Nothing was checked yet.
+        return None
+    eligible(child.returncode != 3, "edited Rust sources must be newer than every copied output")
+    require(child.returncode == 0, "native target verification failed")
+    found = json.loads(child.stdout)
+    return ({k: found[k] for k in ("files", "bytes", "digest")},
+            {tuple(pair) for pair in found["ids"]} if need_ids else set())
+
+
+def verify_target(tool, root, profile, edited_at=None, workers=1, other=None, need_ids=True):
+    """Take the inventory natively. A failed native check is never repeated here."""
+    if os.access(tool, os.X_OK):
+        found = native_inventory(tool, root, profile, edited_at, workers, need_ids)
+        if found is not None:
+            return found
+    return inventory(root, profile, edited_at, workers, other)
+
+
 def run(*argv, data=None):
     with tempfile.TemporaryDirectory(prefix="blink-probe-") as folder:
         # The folder is new each time, so a compiler cache would never be read.
@@ -676,8 +711,8 @@ def identity(tool, cargo, target, args, edits=None, workers=1, prior_meta=None):
             pool.shutdown(wait=True, cancel_futures=True)
 
 
-def write_record(out, source, profile, workers=1):
-    info, _ = inventory(out, profile, workers=workers)
+def write_record(tool, out, source, profile, workers=1):
+    info, _ = verify_target(tool, out, profile, workers=workers, need_ids=False)
     raw = encode({"format": FORMAT, "selection": out.name, "inputs": source, "target": info}) + b"\n"
     f = out.parent/(digest(raw)+".blink")
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".record-") as temp:
@@ -870,18 +905,18 @@ def restore(pin, tool, cargo, target, args, profile, delta=False, workers=1):
                              for rel, s in folders})
         after = {} if delta else None
         if workers > 1:
-            # The second pass needs one thread and the copy check keeps the
-            # rest of the grant, then also uses that thread's share once the
-            # second pass is done. Both finish before any gate is evaluated,
-            # and the gates run in the serial order.
+            # The second pass needs one thread and the copy check, a child
+            # process, keeps the rest of the grant. Both finish before any
+            # gate is evaluated, and the gates run in the serial order.
             with ThreadPoolExecutor(max_workers=1) as side:
                 second = side.submit(identity, tool, cargo, target, args, after, 1, meta)
-                stamp_copy, private = inventory(clone, profile, edited_at, workers - 1, second)
+                stamp_copy, private = verify_target(tool, clone, profile, edited_at,
+                                                     workers - 1, second)
                 eligible(stamp_copy == r["target"], "copy content changed")
                 require(private.isdisjoint(original), "linked files in copy")
                 now = second.result()[0]
         else:
-            stamp_copy, private = inventory(clone, profile, edited_at, workers)
+            stamp_copy, private = verify_target(tool, clone, profile, edited_at, workers)
             eligible(stamp_copy == r["target"], "copy content changed")
             require(private.isdisjoint(original), "linked files in copy")
             now = identity(tool, cargo, target, args, after, 1, meta)[0]
@@ -919,7 +954,7 @@ def main(mode, value, tool, cargo, out, *args, workers=1):
     if mode == "start":
         return key
     require(mode == "finish" and key == value, "inputs changed during linting")
-    return write_record(target, key, profile, workers)
+    return write_record(tool, target, key, profile, workers)
 
 
 def cli(argv):

@@ -421,6 +421,11 @@ fn execute() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 fn main() -> ExitCode {
+    // Only the lint snapshot helper calls this. It is not part of the CLI.
+    #[cfg(target_os = "linux")]
+    if let Some(args) = lint::inventory::arguments() {
+        return lint::inventory::run(&args);
+    }
     match execute() {
         Ok(code) => code,
         Err(e) => {

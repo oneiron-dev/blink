@@ -1648,7 +1648,7 @@ print(snap["cli"](sys.argv[4:]))
         let scratch = out.0.join("scratch");
         fs::create_dir(&scratch).unwrap();
         let run = Command::new("python3")
-            .args(["-I", "-B", "-c", FORMAT_CHECK, HELPER])
+            .args(["-I", "-B", "-X", "utf8", "-c", FORMAT_CHECK, HELPER])
             .arg(&scratch)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -1676,6 +1676,197 @@ print(snap["cli"](sys.argv[4:]))
                 "checkout 9123e12105d932e4d3c922386e722e9d78a3b1d2e3101b11ded624fef2289b7c",
                 "ok",
             ]
+        );
+    }
+
+    // Continues after the fixed target of FORMAT_CHECK and compares both
+    // engines on it, then on odd names, links, read-only folders and failures.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const NATIVE: &str = r##"
+tool = sys.argv[3]
+native, python = snap["native_inventory"], snap["inventory"]
+Unsupported = snap["Unsupported"]
+AGE = ("Unsupported", "edited Rust sources must be newer than every copied output")
+
+
+def raw_call(*args):
+    return subprocess.run([tool, "__blink-internal-inventory", *args], stdin=subprocess.DEVNULL,
+                          capture_output=True)
+
+
+def attempt(task, *args):
+    try:
+        return task(*args)
+    except (ValueError, OSError, Unsupported) as error:
+        return type(error).__name__, str(error)
+
+
+def same(root, profile="debug", expected=None):
+    want = python(root, profile)
+    assert expected is None or want[0] == expected
+    newest = max(p.lstat().st_mtime_ns for p in [root, *root.rglob("*")])
+    for workers in (1, 2, 3, 4):
+        assert python(root, profile, None, workers) == want
+        assert native(tool, root, profile, None, workers) == want, workers
+        for edited_at in (newest, newest - 1, 1, 0, -5):
+            assert attempt(python, root, profile, edited_at, workers) == AGE
+            assert attempt(native, tool, root, profile, edited_at, workers) == AGE
+    assert python(root, profile, newest + 1, 4) == want
+    assert native(tool, root, profile, newest + 1, 4) == want
+    assert native(tool, root, profile, newest + 1, 3, False) == (want[0], set())
+    done = raw_call("4", str(root), profile, "none", "ids")
+    found = json.loads(done.stdout)
+    assert done.returncode == 0 and done.stdout.count(b"\n") == 1 and not done.stderr
+    assert list(found) == ["files", "bytes", "digest", "ids"] and len(found["ids"]) == found["files"]
+    done = raw_call("1", str(root), profile, "none", "no-ids")
+    assert list(json.loads(done.stdout)) == ["files", "bytes", "digest"]
+    assert raw_call("2", str(root), profile, str(newest), "ids").returncode == 3
+    return want
+
+
+def refused(root, profile="debug"):
+    for workers in (1, 2, 3, 4):
+        assert attempt(python, root, profile, None, workers)[0] not in ("Unsupported", dict)
+        found = attempt(native, tool, root, profile, None, workers)
+        assert found == ("ValueError", "native target verification failed"), found
+    done = raw_call("4", str(root), profile, "none", "ids")
+    assert done.returncode == 2 and not done.stdout and done.stderr
+
+
+print(json.dumps(golden, sort_keys=True))
+same(target, expected=golden)
+
+# Names that sort differently as bytes, as code points and as path text.
+names = [b"raw-\xff", b"raw-\xff\xfe", b"\x80", b"\xff", b"\xc3", b"\xc3\xa9", b"e\xcc\x81", b"\xe2\x82",
+         b"\xe2\x82\xac", b"\xed\x9f\xbf", b"\xed\xa0\x80", b"\xee\x80\x80", b"\xef\xbf\xbd", b"\xf0\x9f\x98\x80",
+         b"\xf0\x9f\x98", b"\xf4\x90\x80\x80", b"a", b"a-b", b"a.b", b"A", b" ", b"new\nline", b'quo"te\\', b"~"]
+odd = base/"odd"
+for folder in ("blink/deps", "blink/.fingerprint", "blink/a", "blink/a-", "blink/only/empty/folders"):
+    (odd/folder).mkdir(parents=True)
+for i, folder in enumerate((b"blink/deps", b"blink")):
+    top = os.fsencode(odd) + b"/" + folder
+    for j, name in enumerate(names):
+        path = top + b"/" + name
+        if i:
+            # The same names as folders, each with one file. "a" is there already.
+            os.makedirs(path, exist_ok=True)
+            path += b"/x"
+        with open(path, "wb") as f:
+            f.write(body(j, [0, 5, 262143, 262144, 262145, 1048576, 1048577, 3 << 20][j % 8]))
+        os.utime(path, ns=(0, [0, 1, -1, -1_500_000_000, 1_700_000_000_000_000_001][j % 5]))
+os.link(odd/"blink/deps/a", odd/"blink/twin")
+os.chmod(odd/"blink/deps/a-b", 0o4711)
+os.chmod(odd/"blink/deps/a.b", 0o400)
+os.chmod(odd/"blink/deps", 0o500)
+os.chmod(odd/"blink/only", 0o555)
+info, ids = same(odd, "blink")
+assert info["files"] == 2 * len(names) + 1 and len(ids) == info["files"] - 1
+
+# Neither engine accepts these, and neither calls them a miss.
+refused(odd)
+refused(odd/"blink")
+refused(base/"absent")
+(base/"alias").symlink_to(odd)
+refused(base/"alias", "blink")
+for make in (lambda p: p.symlink_to("deps"), lambda p: p.symlink_to("absent"), os.mkfifo):
+    make(odd/"blink/extra")
+    refused(odd, "blink")
+    (odd/"blink/extra").unlink()
+if os.geteuid():
+    os.chmod(odd/"blink/deps/a.b", 0)
+    refused(odd, "blink")
+    os.chmod(odd/"blink/deps/a.b", 0o400)
+same(odd, "blink")
+for args in ((), ("4",), ("0", str(odd), "blink", "none", "ids"), ("4", "odd", "blink", "none", "ids"),
+             ("4", str(odd), "blink", "soon", "ids"), ("4", str(odd), "blink", "none", "ids", "x")):
+    done = raw_call(*args)
+    assert done.returncode == 2 and not done.stdout, args
+
+# The helper chooses by the program it was given. Only a program without an
+# engine falls back, and a failed check never does.
+verify, calls = snap["verify_target"], []
+snap["inventory"] = lambda *args: calls.append(args) or "python"
+assert verify(tool, odd, "blink", None, 2) == (info, ids) and not calls
+# Non-UTF-8 filesystem encodings fall back to Python so sort order matches scandir.
+real_fsenc = sys.getfilesystemencoding
+sys.getfilesystemencoding = lambda: "iso-8859-1"
+try:
+    assert native(tool, odd, "blink", None, 2) is None
+    assert verify(tool, odd, "blink", None, 2) == "python" and calls.pop()[0] == odd
+finally:
+    sys.getfilesystemencoding = real_fsenc
+assert attempt(verify, tool, odd, "debug")[0] == "ValueError" and not calls
+assert attempt(verify, tool, odd, "blink", 1) == AGE and not calls
+fake = base/"fake"
+for code, text in ((4, ""), (1, ""), (101, ""), (0, "{}"), (0, "")):
+    fake.write_text(f"#!/bin/sh\necho '{text}'\nexit {code}\n")
+    fake.chmod(0o600)
+    assert verify(str(fake), odd, "blink") == "python" and calls.pop()[0] == odd
+    fake.chmod(0o700)
+    try:
+        assert verify(str(fake), odd, "blink") == "python" and code == 4 and calls.pop()[0] == odd
+    except (ValueError, KeyError):
+        assert code != 4 and not calls
+print("ok")
+"##;
+
+    #[test]
+    fn native_inventory_is_bit_for_bit_the_same() {
+        let out = Project::new("native-inventory");
+        let scratch = out.0.join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let (fixture, _) = FORMAT_CHECK.split_once("if new:\n").unwrap();
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let tail = r#"
+tool = sys.argv[3]
+done = subprocess.run([tool, "__blink-internal-inventory", "2", str(target), "debug", "none", "ids"],
+                      stdin=subprocess.DEVNULL, capture_output=True)
+assert done.returncode == 4 and not done.stdout, done
+assert snap["native_inventory"](tool, target, "debug", None, 2) is None
+assert snap["verify_target"](tool, target, "debug", None, 2) == snap["inventory"](target, "debug", None, 2)
+print(json.dumps(golden, sort_keys=True))
+print("ok")
+"#;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let tail = NATIVE;
+        let run = Command::new("python3")
+            .args(["-I", "-B", "-X", "utf8", "-c"])
+            .arg(format!("{fixture}{tail}"))
+            .arg(HELPER)
+            .arg(&scratch)
+            .arg(env!("CARGO_BIN_EXE_cargo-blink"))
+            .output()
+            .unwrap();
+        Command::new("chmod")
+            .args(["-R", "u+rwx"])
+            .arg(&scratch)
+            .status()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let golden = r#"{"bytes": 22714485, "digest": "cb3d559ddde5182b5b579459057adc2d737b41140999b0f05b4d362b2a2c2f9c", "files": 61}"#;
+        assert_eq!(
+            String::from_utf8(run.stdout).unwrap(),
+            format!("inventory {golden}\n{golden}\nok\n")
+        );
+        // The command is internal. Only its exact first argument starts it.
+        for args in [&["--help"][..], &["clippy", "--help"]] {
+            let help = Project::checked(
+                Command::new(env!("CARGO_BIN_EXE_cargo-blink")).args(args),
+                0,
+            );
+            assert!(!String::from_utf8_lossy(&help.stdout).contains("internal"));
+        }
+        Project::checked(
+            Command::new(env!("CARGO_BIN_EXE_cargo-blink")).args([
+                "blink",
+                "__blink-internal-inventory",
+                "1",
+            ]),
+            2,
         );
     }
 

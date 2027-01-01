@@ -1,4 +1,6 @@
 //! Explicit, isolated Clippy. Cargo remains the only freshness authority.
+#[cfg(target_os = "linux")]
+pub mod inventory;
 mod policy;
 mod prime;
 mod snapshot;
