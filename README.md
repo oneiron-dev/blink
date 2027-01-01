@@ -2,7 +2,7 @@
 
 Fast native Rust edit builds, Clippy warm-target acceleration, and Cargo timing analysis.
 
-> **Status:** `0.5.0-alpha.15` pre-release snapshot. A Clippy selection is now keyed on each workspace member's complete manifest, implicit README presence, member order, `Cargo.lock` and the manifests of local path dependencies; in our Cargo 1.96.1 regression probes `clippy::cargo_common_metadata` agrees with a fresh target. Workspace shapes that cannot be reproduced exactly (character-class or leading-dot member globs, uncertain links) are refused instead of reused. Correctness and speed work toward `0.5.0` continues.
+> **Status:** `0.5.0` release. Clippy selections key every workspace member's complete manifest, implicit README discovery, member order, `Cargo.lock`, and local path dependency manifests so `clippy::cargo_common_metadata` matches fresh Cargo, while refusing workspace shapes that cannot be verified exactly (character-class or leading-dot member globs, uncertain symlinks). Linux warm-target restore, check-to-Clippy priming, closed-workspace metadata queries, and multi-threaded native SHA-256 inventory verification run under the effective job grant with bit-for-bit receipt parity.
 
 ## Install from source
 
