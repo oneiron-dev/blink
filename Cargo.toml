@@ -1,0 +1,19 @@
+[package]
+name = "cargo-blink"
+version = "0.5.0-alpha.14"
+edition = "2024"
+rust-version = "1.85"
+description = "Fast native Rust edit builds and Cargo timing analysis"
+license = "Apache-2.0"
+repository = "https://github.com/oneiron-dev/blink"
+publish = false
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
+jobserver = "0.1.35"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[profile.release]
+strip = "debuginfo"

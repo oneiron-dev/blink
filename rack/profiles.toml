@@ -1,0 +1,32 @@
+# Optional examples. Copy to the workspace root as Blink.toml or use
+# --profiles /absolute/path/to/profiles.toml --preset NAME.
+# Built-in dev, once, test, workspace and release remain fixed.
+version = 1
+
+# For a long session with repeated CPU-heavy tests.
+[profiles.repeat]
+inherits = "test"
+opt-level = 1
+
+# Optimize just the packages used in the smaller Gate experiment.
+[profiles.fast]
+inherits = "test"
+[profiles.fast.packages]
+core-base = 1
+core-rows = 1
+core-gate-read = 1
+
+# A tighter ceiling on top of the usual cgroup and runner settings.
+[profiles.small]
+inherits = "dev"
+max-jobs = 2
+
+# Keep source locations in stack traces during local debugging.
+[profiles.trace]
+inherits = "small"
+debug = "line-tables-only"
+
+# Reduce disk usage for a single build in a disposable environment.
+[profiles.cloud]
+inherits = "once"
+max-jobs = 4

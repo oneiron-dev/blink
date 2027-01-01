@@ -1,0 +1,1253 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index eff1d32..95f1e4b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2366,6 +2366,108 @@ dependencies = [
+  "zstd",
+ ]
+ 
++[[package]]
++name = "host-form-codec"
++version = "0.0.1"
++dependencies = [
++ "core-base",
++ "core-pack-api",
++ "core-rows",
++ "postcard",
++ "serde",
++ "serde_json",
++]
++
++[[package]]
++name = "host-forms-compute"
++version = "0.0.1"
++dependencies = [
++ "host-form-codec",
++ "pack-gpu-jobs",
++ "pack-linux-scope",
++ "pack-rented-machine-providers",
++]
++
++[[package]]
++name = "host-forms-core"
++version = "0.0.1"
++dependencies = [
++ "core-gate-bodies",
++ "host-form-codec",
++]
++
++[[package]]
++name = "host-forms-memory"
++version = "0.0.1"
++dependencies = [
++ "host-form-codec",
++ "pack-claim-extraction",
++ "pack-memory-consolidation",
++ "pack-notes",
++ "pack-recall-ranking",
++ "pack-source-import",
++]
++
++[[package]]
++name = "host-forms-models"
++version = "0.0.1"
++dependencies = [
++ "host-form-codec",
++ "pack-agent-definitions",
++ "pack-agent-dispatch",
++ "pack-agent-loop",
++ "pack-local-inference",
++ "pack-model-library",
++ "pack-model-routing",
++ "pack-model-wire",
++]
++
++[[package]]
++name = "host-forms-talk"
++version = "0.0.1"
++dependencies = [
++ "core-pack-api",
++ "host-form-codec",
++ "pack-room-participation",
++ "pack-talk",
++]
++
++[[package]]
++name = "host-forms-tasks"
++version = "0.0.1"
++dependencies = [
++ "host-form-codec",
++ "pack-code-mode",
++ "pack-context-folding",
++ "pack-program",
++ "pack-tasks",
++ "pack-timers",
++]
++
++[[package]]
++name = "host-forms-training"
++version = "0.0.1"
++dependencies = [
++ "core-pack-api",
++ "host-form-codec",
++ "pack-experiment-loop",
++ "pack-model-training",
++ "pack-skills",
++ "pack-typed-judgments",
++]
++
++[[package]]
++name = "host-forms-workspace"
++version = "0.0.1"
++dependencies = [
++ "host-form-codec",
++ "pack-artifacts",
++ "pack-context-board",
++ "pack-document-editing",
++ "pack-lens",
++ "pack-storage-tiers",
++]
++
+ [[package]]
+ name = "host-home"
+ version = "0.0.1"
+@@ -2379,6 +2481,13 @@ dependencies = [
+  "core-project",
+  "core-secret",
+  "host-built-from",
++ "host-forms-compute",
++ "host-forms-memory",
++ "host-forms-models",
++ "host-forms-talk",
++ "host-forms-tasks",
++ "host-forms-training",
++ "host-forms-workspace",
+  "host-job-unit",
+  "host-mcp",
+  "host-native-tools",
+@@ -2508,6 +2617,8 @@ dependencies = [
+  "cranelift-codegen",
+  "getrandom 0.2.17",
+  "host-door-client",
++ "host-form-codec",
++ "host-forms-core",
+  "host-job-unit",
+  "libc",
+  "oxc_allocator",
+diff --git a/Cargo.toml b/Cargo.toml
+index 6239f14..20bd614 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -109,9 +109,8 @@ opt-level = 1
+ [profile.dev.package."*"]
+ opt-level = 3
+ 
+-# hosts/home links every pack's generic `forms` table into one crate: at opt-level 1 that single crate took 310 s to
+-# build on the builders' host against 67 s unoptimized (measured 23 Dec 2026), while every library it calls (core/*,
+-# packs/*, hosts/node, outside crates) keeps its opt-level above. Release builds are unchanged.
++# The command line and its table of linked packs are edited together. Keep
++# them and the generic form readers below at level zero in development.
+ [profile.dev.package.host-home]
+ opt-level = 0
+ 
+@@ -119,3 +118,28 @@ opt-level = 0
+ # built as the outside crates are.
+ [profile.dev.package.host-built-from]
+ opt-level = 3
++
++# Each group compiles its own serde readers once, in parallel with the host.
++[profile.dev.package.host-forms-core]
++opt-level = 0
++
++[profile.dev.package.host-forms-compute]
++opt-level = 0
++
++[profile.dev.package.host-forms-models]
++opt-level = 0
++
++[profile.dev.package.host-forms-memory]
++opt-level = 0
++
++[profile.dev.package.host-forms-workspace]
++opt-level = 0
++
++[profile.dev.package.host-forms-tasks]
++opt-level = 0
++
++[profile.dev.package.host-forms-talk]
++opt-level = 0
++
++[profile.dev.package.host-forms-training]
++opt-level = 0
+diff --git a/hosts/form-codec/Cargo.toml b/hosts/form-codec/Cargo.toml
+new file mode 100644
+index 0000000..a73763d
+--- /dev/null
++++ b/hosts/form-codec/Cargo.toml
+@@ -0,0 +1,20 @@
++[package]
++name = "host-form-codec"
++description = "The door's typed readers, independent of the running host and the packs."
++version.workspace = true
++edition.workspace = true
++publish.workspace = true
++
++[package.metadata.order]
++layer = "host"
++
++[lib]
++doctest = false
++
++[dependencies]
++core-base = { workspace = true }
++core-pack-api = { workspace = true }
++core-rows = { workspace = true }
++postcard = { workspace = true }
++serde = { workspace = true }
++serde_json = { workspace = true }
+diff --git a/hosts/form-codec/src/lib.rs b/hosts/form-codec/src/lib.rs
+new file mode 100644
+index 0000000..547583c
+--- /dev/null
++++ b/hosts/form-codec/src/lib.rs
+@@ -0,0 +1,86 @@
++//! Per-type conversions for the door. The host keeps ownership of both maps and
++//! decides which walks run. Pack adapters can compile these conversions as soon
++//! as the pack is available, without waiting for the rest of host-node.
++
++use core_base::register::Name;
++use core_pack_api::FormWalker;
++use model_ids::ModelIds;
++use serde::Serialize;
++use serde::de::DeserializeOwned;
++use serde_json::Value;
++use std::collections::{BTreeMap, BTreeSet};
++
++pub mod model_ids;
++pub mod shape;
++
++/// The steps of one typed form.
++#[derive(Clone)]
++pub struct Typed {
++    pub to_bytes: fn(Value) -> Result<Vec<u8>, String>,
++    pub to_text: fn(&[u8]) -> Result<Value, String>,
++    /// Writes out the short references in a call's JSON ([`ModelIds::write_out`]).
++    pub write_out: fn(&ModelIds, &mut Value) -> Result<Option<model_ids::Unknown>, String>,
++    /// The JSON of the form's bytes as a model reads it ([`ModelIds::write`]).
++    pub to_model: fn(&[u8], &ModelIds) -> Option<Value>,
++    /// The form's fields as a JSON Schema, read off its type ([`crate::shape::schema`]).
++    schema: fn() -> Value,
++    /// That schema, read once: a refused call and the check for fields the form does not have read it.
++    read: std::sync::Arc<std::sync::OnceLock<Value>>,
++}
++
++impl Typed {
++    pub fn fields(&self) -> &Value {
++        self.read.get_or_init(self.schema)
++    }
++}
++
++fn text_to_bytes<T: Serialize + DeserializeOwned>(value: Value) -> Result<Vec<u8>, String> {
++    let typed: T = serde_json::from_value(value).map_err(|e| e.to_string())?;
++    postcard::to_allocvec(&typed).map_err(|e| e.to_string())
++}
++
++fn bytes_to_text<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<Value, String> {
++    let typed: T = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
++    serde_json::to_value(&typed).map_err(|e| e.to_string())
++}
++
++fn bytes_to_model<T: Serialize + DeserializeOwned>(
++    bytes: &[u8],
++    model: &ModelIds,
++) -> Option<Value> {
++    model.write(&postcard::from_bytes::<T>(bytes).ok()?).ok()
++}
++
++/// A borrow of one host's two form maps. Each pack supplies an ordinary function
++/// over this concrete walker. Registrations go straight into the original maps in call order.
++pub struct Entries<'a> {
++    typed: &'a mut BTreeMap<Name, Typed>,
++    bytes: &'a mut BTreeSet<Name>,
++}
++
++impl<'a> Entries<'a> {
++    /// Collect the walk in the caller's maps. Consecutive walks share these
++    /// maps so the last typed reader registered under a name still wins.
++    pub fn new(typed: &'a mut BTreeMap<Name, Typed>, bytes: &'a mut BTreeSet<Name>) -> Self {
++        Self { typed, bytes }
++    }
++}
++
++impl FormWalker for Entries<'_> {
++    fn form<T: Serialize + DeserializeOwned + 'static>(&mut self, name: Name) {
++        self.typed.insert(
++            name,
++            Typed {
++                to_bytes: text_to_bytes::<T>,
++                to_text: bytes_to_text::<T>,
++                write_out: ModelIds::write_out::<T>,
++                to_model: bytes_to_model::<T>,
++                schema: crate::shape::schema::<T>,
++                read: Default::default(),
++            },
++        );
++    }
++    fn bytes(&mut self, name: Name) {
++        self.bytes.insert(name);
++    }
++}
+diff --git a/hosts/node/src/forms/model_ids.rs b/hosts/form-codec/src/model_ids.rs
+similarity index 97%
+rename from hosts/node/src/forms/model_ids.rs
+rename to hosts/form-codec/src/model_ids.rs
+index fbb890d..7dcb5a4 100644
+--- a/hosts/node/src/forms/model_ids.rs
++++ b/hosts/form-codec/src/model_ids.rs
+@@ -1,11 +1,11 @@
+-//! Short references in a model's calls and answers ([`super::Forms::with_model_ids`],
+-//! [`super::Forms::with_model_places`]): where a verb's form holds an [`Id`] or a [`Place`], a model
++//! Short references in a model's calls and answers (`Forms::with_model_ids`,
++//! `Forms::with_model_places`): where a verb's form holds an [`Id`] or a [`Place`], a model
+ //! may write the reference it was shown (`m3`, `sp2`), and the answer made for a model
+-//! ([`super::Forms::model_output`]) shows it that reference again.
++//! (`Forms::model_output`) shows it that reference again.
+ //!
+ //! What holds an id is asked of the form's type, never guessed from a field's name or a text: a call
+-//! is read and an answer written through a walk of the type's own serde code ([`Reader`],
+-//! [`Writer`]), and a value is an id when `Id`'s own reader or writer is what calls ([`Lines`]). So
++//! is read and an answer written through a walk of the type's own serde code (`Reader`,
++//! `Writer`), and a value is an id when `Id`'s own reader or writer is what calls (`Lines`). So
+ //! an id in a list, an option, a variant, a newtype or the key of a map is found, while a caption
+ //! that spells a reference, a public key of the same 33 bytes and a struct that only looks like a
+ //! place are left alone.
+@@ -38,13 +38,13 @@ type Short<T> = Arc<dyn Fn(T) -> Option<String> + Send + Sync>;
+ 
+ /// The lookups of one host's forms, both ways, for its ids and for its places.
+ #[derive(Clone, Default)]
+-pub(super) struct ModelIds {
+-    pub(super) ids: Option<(Long<Id>, Short<Id>)>,
+-    pub(super) places: Option<(Long<Place>, Short<Place>)>,
++pub struct ModelIds {
++    pub ids: Option<(Long<Id>, Short<Id>)>,
++    pub places: Option<(Long<Place>, Short<Place>)>,
+ }
+ 
+ impl ModelIds {
+-    pub(super) fn is_empty(&self) -> bool {
++    pub fn is_empty(&self) -> bool {
+         self.ids.is_none() && self.places.is_none()
+     }
+ 
+@@ -72,14 +72,14 @@ impl ModelIds {
+     }
+ 
+     /// `typed` as its JSON, each id and place that has a reference written as that reference.
+-    pub(super) fn write<T: Serialize>(&self, typed: &T) -> Result<Value, serde_json::Error> {
++    pub fn write<T: Serialize>(&self, typed: &T) -> Result<Value, serde_json::Error> {
+         typed.serialize(Writer(&Walk::over(self, Some(lines()))))
+     }
+ 
+     /// Writes out, in the JSON of a call, every reference that stands where `T` holds an id or a
+     /// place. `Ok(Some(_))`: the reading stopped at a reference nobody knows. `Err`: why the call
+-    /// cannot be written out ([`READ_AGAIN`]).
+-    pub(super) fn write_out<T: Serialize + DeserializeOwned>(
++    /// cannot be written out (`READ_AGAIN`).
++    pub fn write_out<T: Serialize + DeserializeOwned>(
+         &self,
+         call: &mut Value,
+     ) -> Result<Option<Unknown>, String> {
+@@ -223,7 +223,7 @@ fn reference(text: &str) -> Option<&str> {
+ }
+ 
+ /// A reference that stands where the form holds an id or a place, and that this host does not know.
+-pub(super) struct Unknown {
++pub struct Unknown {
+     /// The path of fields to it; empty: the form itself.
+     at: String,
+     text: String,
+@@ -232,7 +232,7 @@ pub(super) struct Unknown {
+ impl Unknown {
+     /// Whether serde's `sentence` is about this reference: it quotes it, or it is the sentence of an
+     /// untagged enum, which does not say why none of its variants took the value.
+-    pub(super) fn explains(&self, sentence: &str) -> bool {
++    pub fn explains(&self, sentence: &str) -> bool {
+         let quoted = format!("string {:?}, expected ", self.text);
+         ["invalid value: ", "invalid type: "]
+             .iter()
+diff --git a/hosts/node/src/shape.rs b/hosts/form-codec/src/shape.rs
+similarity index 100%
+rename from hosts/node/src/shape.rs
+rename to hosts/form-codec/src/shape.rs
+diff --git a/hosts/forms-compute/Cargo.toml b/hosts/forms-compute/Cargo.toml
+new file mode 100644
+index 0000000..7901814
+--- /dev/null
++++ b/hosts/forms-compute/Cargo.toml
+@@ -0,0 +1,18 @@
++[package]
++name = "host-forms-compute"
++description = "The door's readers of compute forms."
++version.workspace = true
++edition.workspace = true
++publish.workspace = true
++
++[package.metadata.order]
++layer = "host"
++
++[lib]
++doctest = false
++
++[dependencies]
++host-form-codec = { path = "../form-codec" }
++pack-gpu-jobs = { path = "../../packs/pack-gpu-jobs" }
++pack-linux-scope = { path = "../../packs/pack-linux-scope" }
++pack-rented-machine-providers = { path = "../../packs/pack-rented-machine-providers" }
+diff --git a/hosts/forms-compute/src/lib.rs b/hosts/forms-compute/src/lib.rs
+new file mode 100644
+index 0000000..61dffdb
+--- /dev/null
++++ b/hosts/forms-compute/src/lib.rs
+@@ -0,0 +1,19 @@
++//! Compile the compute pack readers once for the door's concrete walker.
++
++use host_form_codec::Entries;
++
++pub fn gpu_jobs(entries: &mut Entries<'_>) {
++    pack_gpu_jobs::forms(entries);
++}
++
++pub fn linux_scope(entries: &mut Entries<'_>) {
++    pack_linux_scope::forms(entries);
++}
++
++pub fn runpod(entries: &mut Entries<'_>) {
++    pack_rented_machine_providers::runpod::forms(entries);
++}
++
++pub fn nebius(entries: &mut Entries<'_>) {
++    pack_rented_machine_providers::rent_port::nebius::forms(entries);
++}
+diff --git a/hosts/forms-core/Cargo.toml b/hosts/forms-core/Cargo.toml
+new file mode 100644
+index 0000000..32b77c9
+--- /dev/null
++++ b/hosts/forms-core/Cargo.toml
+@@ -0,0 +1,16 @@
++[package]
++name = "host-forms-core"
++description = "The door's readers of the core's forms."
++version.workspace = true
++edition.workspace = true
++publish.workspace = true
++
++[package.metadata.order]
++layer = "host"
++
++[lib]
++doctest = false
++
++[dependencies]
++core-gate-bodies = { workspace = true }
++host-form-codec = { path = "../form-codec" }
+diff --git a/hosts/forms-core/src/lib.rs b/hosts/forms-core/src/lib.rs
+new file mode 100644
+index 0000000..d447c50
+--- /dev/null
++++ b/hosts/forms-core/src/lib.rs
+@@ -0,0 +1,7 @@
++//! Keep the generic readers out of host-node's build and edit path.
++
++use host_form_codec::Entries;
++
++pub fn all(entries: &mut Entries<'_>) {
++    core_gate_bodies::forms::all(entries);
++}
+diff --git a/hosts/forms-memory/Cargo.toml b/hosts/forms-memory/Cargo.toml
+new file mode 100644
+index 0000000..ad7206e
+--- /dev/null
++++ b/hosts/forms-memory/Cargo.toml
+@@ -0,0 +1,20 @@
++[package]
++name = "host-forms-memory"
++description = "The door's readers of memory forms."
++version.workspace = true
++edition.workspace = true
++publish.workspace = true
++
++[package.metadata.order]
++layer = "host"
++
++[lib]
++doctest = false
++
++[dependencies]
++host-form-codec = { path = "../form-codec" }
++pack-claim-extraction = { path = "../../packs/pack-claim-extraction" }
++pack-memory-consolidation = { path = "../../packs/pack-memory-consolidation" }
++pack-notes = { path = "../../packs/pack-notes" }
++pack-recall-ranking = { path = "../../packs/pack-recall-ranking" }
++pack-source-import = { path = "../../packs/pack-source-import" }
+diff --git a/hosts/forms-memory/src/lib.rs b/hosts/forms-memory/src/lib.rs
+new file mode 100644
+index 0000000..085fb40
+--- /dev/null
++++ b/hosts/forms-memory/src/lib.rs
+@@ -0,0 +1,23 @@
++//! Compile the memory pack readers once for the door's concrete walker.
++
++use host_form_codec::Entries;
++
++pub fn notes(entries: &mut Entries<'_>) {
++    pack_notes::forms(entries);
++}
++
++pub fn recall_ranking(entries: &mut Entries<'_>) {
++    pack_recall_ranking::forms(entries);
++}
++
++pub fn memory_consolidation(entries: &mut Entries<'_>) {
++    pack_memory_consolidation::forms(entries);
++}
++
++pub fn claim_extraction(entries: &mut Entries<'_>) {
++    pack_claim_extraction::forms(entries);
++}
++
++pub fn source_import(entries: &mut Entries<'_>) {
++    pack_source_import::forms(entries);
++}
+diff --git a/hosts/forms-models/Cargo.toml b/hosts/forms-models/Cargo.toml
+new file mode 100644
+index 0000000..d21793f
+--- /dev/null
++++ b/hosts/forms-models/Cargo.toml
+@@ -0,0 +1,22 @@
++[package]
++name = "host-forms-models"
++description = "The door's readers of models forms."
++version.workspace = true
++edition.workspace = true
++publish.workspace = true
++
++[package.metadata.order]
++layer = "host"
++
++[lib]
++doctest = false
++
++[dependencies]
++host-form-codec = { path = "../form-codec" }
++pack-agent-definitions = { path = "../../packs/pack-agent-definitions" }
++pack-agent-dispatch = { path = "../../packs/pack-agent-dispatch" }
++pack-agent-loop = { path = "../../packs/pack-agent-loop" }
++pack-local-inference = { path = "../../packs/pack-local-inference" }
++pack-model-library = { path = "../../packs/pack-model-library" }
++pack-model-routing = { path = "../../packs/pack-model-routing" }
++pack-model-wire = { path = "../../packs/pack-model-wire" }
+diff --git a/hosts/forms-models/src/lib.rs b/hosts/forms-models/src/lib.rs
+new file mode 100644
+index 0000000..c1e6010
+--- /dev/null
++++ b/hosts/forms-models/src/lib.rs
+@@ -0,0 +1,31 @@
++//! Compile the models pack readers once for the door's concrete walker.
++
++use host_form_codec::Entries;
++
++pub fn model_routing(entries: &mut Entries<'_>) {
++    pack_model_routing::forms(entries);
++}
++
++pub fn model_wire(entries: &mut Entries<'_>) {
++    pack_model_wire::forms(entries);
++}
++
++pub fn model_library(entries: &mut Entries<'_>) {
++    pack_model_library::forms(entries);
++}
++
++pub fn local_inference(entries: &mut Entries<'_>) {
++    pack_local_inference::forms(entries);
++}
++
++pub fn agent_dispatch(entries: &mut Entries<'_>) {
++    pack_agent_dispatch::forms(entries);
++}
++
++pub fn agent_definitions(entries: &mut Entries<'_>) {
++    pack_agent_definitions::forms(entries);
++}
++
++pub fn agent_loop(entries: &mut Entries<'_>) {
++    pack_agent_loop::forms(entries);
++}
+diff --git a/hosts/forms-talk/Cargo.toml b/hosts/forms-talk/Cargo.toml
+new file mode 100644
+index 0000000..a2ac918
+--- /dev/null
++++ b/hosts/forms-talk/Cargo.toml
+@@ -0,0 +1,18 @@
++[package]
++name = "host-forms-talk"
++description = "The door's readers of talk forms."
++version.workspace = true
++edition.workspace = true
++publish.workspace = true
++
++[package.metadata.order]
++layer = "host"
++
++[lib]
++doctest = false
++
++[dependencies]
++core-pack-api = { workspace = true }
++host-form-codec = { path = "../form-codec" }
++pack-room-participation = { path = "../../packs/pack-room-participation" }
++pack-talk = { path = "../../packs/pack-talk" }
+diff --git a/hosts/forms-talk/src/lib.rs b/hosts/forms-talk/src/lib.rs
+new file mode 100644
+index 0000000..fc89baa
+--- /dev/null
++++ b/hosts/forms-talk/src/lib.rs
+@@ -0,0 +1,13 @@
++//! Compile the talk pack readers once for the door's concrete walker.
++
++use host_form_codec::Entries;
++
++mod room;
++
++pub fn talk(entries: &mut Entries<'_>) {
++    pack_talk::forms(entries);
++}
++
++pub fn room(entries: &mut Entries<'_>) {
++    room::forms(entries);
++}
+diff --git a/hosts/home/src/linked/room.rs b/hosts/forms-talk/src/room.rs
+similarity index 100%
+rename from hosts/home/src/linked/room.rs
+rename to hosts/forms-talk/src/room.rs
+diff --git a/hosts/forms-tasks/Cargo.toml b/hosts/forms-tasks/Cargo.toml
+new file mode 100644
+index 0000000..5017571
+--- /dev/null
++++ b/hosts/forms-tasks/Cargo.toml
+@@ -0,0 +1,20 @@
++[package]
++name = "host-forms-tasks"
++description = "The door's readers of tasks forms."
++version.workspace = true
++edition.workspace = true
++publish.workspace = true
++
++[package.metadata.order]
++layer = "host"
++
++[lib]
++doctest = false
++
++[dependencies]
++host-form-codec = { path = "../form-codec" }
++pack-code-mode = { path = "../../packs/pack-code-mode" }
++pack-context-folding = { path = "../../packs/pack-context-folding" }
++pack-program = { path = "../../packs/pack-program" }
++pack-tasks = { path = "../../packs/pack-tasks" }
++pack-timers = { path = "../../packs/pack-timers" }
+diff --git a/hosts/forms-tasks/src/lib.rs b/hosts/forms-tasks/src/lib.rs
+new file mode 100644
+index 0000000..9a53d1c
+--- /dev/null
++++ b/hosts/forms-tasks/src/lib.rs
+@@ -0,0 +1,23 @@
++//! Compile the tasks pack readers once for the door's concrete walker.
++
++use host_form_codec::Entries;
++
++pub fn tasks(entries: &mut Entries<'_>) {
++    pack_tasks::forms(entries);
++}
++
++pub fn program(entries: &mut Entries<'_>) {
++    pack_program::forms(entries);
++}
++
++pub fn code_mode(entries: &mut Entries<'_>) {
++    pack_code_mode::forms(entries);
++}
++
++pub fn context_folding(entries: &mut Entries<'_>) {
++    pack_context_folding::forms(entries);
++}
++
++pub fn timers(entries: &mut Entries<'_>) {
++    pack_timers::forms(entries);
++}
+diff --git a/hosts/forms-training/Cargo.toml b/hosts/forms-training/Cargo.toml
+new file mode 100644
+index 0000000..9333954
+--- /dev/null
++++ b/hosts/forms-training/Cargo.toml
+@@ -0,0 +1,20 @@
++[package]
++name = "host-forms-training"
++description = "The door's readers of training forms."
++version.workspace = true
++edition.workspace = true
++publish.workspace = true
++
++[package.metadata.order]
++layer = "host"
++
++[lib]
++doctest = false
++
++[dependencies]
++core-pack-api = { workspace = true }
++host-form-codec = { path = "../form-codec" }
++pack-experiment-loop = { path = "../../packs/pack-experiment-loop" }
++pack-model-training = { path = "../../packs/pack-model-training" }
++pack-skills = { path = "../../packs/pack-skills" }
++pack-typed-judgments = { path = "../../packs/pack-typed-judgments" }
+diff --git a/hosts/forms-training/src/lib.rs b/hosts/forms-training/src/lib.rs
+new file mode 100644
+index 0000000..ac182f9
+--- /dev/null
++++ b/hosts/forms-training/src/lib.rs
+@@ -0,0 +1,21 @@
++//! Compile the training pack readers once for the door's concrete walker.
++
++use host_form_codec::Entries;
++
++mod training;
++
++pub fn experiment(entries: &mut Entries<'_>) {
++    training::experiment(entries);
++}
++
++pub fn skills(entries: &mut Entries<'_>) {
++    training::skills(entries);
++}
++
++pub fn train(entries: &mut Entries<'_>) {
++    training::train(entries);
++}
++
++pub fn judge(entries: &mut Entries<'_>) {
++    training::judge(entries);
++}
+diff --git a/hosts/home/src/linked/training.rs b/hosts/forms-training/src/training.rs
+similarity index 100%
+rename from hosts/home/src/linked/training.rs
+rename to hosts/forms-training/src/training.rs
+diff --git a/hosts/forms-workspace/Cargo.toml b/hosts/forms-workspace/Cargo.toml
+new file mode 100644
+index 0000000..3e4d16c
+--- /dev/null
++++ b/hosts/forms-workspace/Cargo.toml
+@@ -0,0 +1,20 @@
++[package]
++name = "host-forms-workspace"
++description = "The door's readers of workspace forms."
++version.workspace = true
++edition.workspace = true
++publish.workspace = true
++
++[package.metadata.order]
++layer = "host"
++
++[lib]
++doctest = false
++
++[dependencies]
++host-form-codec = { path = "../form-codec" }
++pack-artifacts = { path = "../../packs/pack-artifacts" }
++pack-context-board = { path = "../../packs/pack-context-board" }
++pack-document-editing = { path = "../../packs/pack-document-editing" }
++pack-lens = { path = "../../packs/pack-lens" }
++pack-storage-tiers = { path = "../../packs/pack-storage-tiers" }
+diff --git a/hosts/forms-workspace/src/lib.rs b/hosts/forms-workspace/src/lib.rs
+new file mode 100644
+index 0000000..f370ae8
+--- /dev/null
++++ b/hosts/forms-workspace/src/lib.rs
+@@ -0,0 +1,23 @@
++//! Compile the workspace pack readers once for the door's concrete walker.
++
++use host_form_codec::Entries;
++
++pub fn context_board(entries: &mut Entries<'_>) {
++    pack_context_board::forms(entries);
++}
++
++pub fn lens(entries: &mut Entries<'_>) {
++    pack_lens::forms(entries);
++}
++
++pub fn artifacts(entries: &mut Entries<'_>) {
++    pack_artifacts::forms(entries);
++}
++
++pub fn document_editing(entries: &mut Entries<'_>) {
++    pack_document_editing::forms(entries);
++}
++
++pub fn storage_tiers(entries: &mut Entries<'_>) {
++    pack_storage_tiers::forms(entries);
++}
+diff --git a/hosts/home/Cargo.toml b/hosts/home/Cargo.toml
+index 09b1746..3c7caed 100644
+--- a/hosts/home/Cargo.toml
++++ b/hosts/home/Cargo.toml
+@@ -27,6 +27,13 @@ path = "src/bin/bench_replay.rs"
+ test = false
+ 
+ [dependencies]
++host-forms-compute = { path = "../forms-compute" }
++host-forms-models = { path = "../forms-models" }
++host-forms-memory = { path = "../forms-memory" }
++host-forms-workspace = { path = "../forms-workspace" }
++host-forms-tasks = { path = "../forms-tasks" }
++host-forms-talk = { path = "../forms-talk" }
++host-forms-training = { path = "../forms-training" }
+ core-gate = { workspace = true }
+ core-line = { workspace = true }
+ core-pack-api = { workspace = true }
+diff --git a/hosts/home/src/lib.rs b/hosts/home/src/lib.rs
+index ebe7b70..d081fa6 100644
+--- a/hosts/home/src/lib.rs
++++ b/hosts/home/src/lib.rs
+@@ -11,9 +11,8 @@
+ //! `oneiron built-from` prints the stamp of the sources this program is built from, and needs no vault for it; the
+ //! door's `status` tells the same (`build.rs`).
+ //!
+-//! The packs the program `oneiron` links ([`linked`]), compiled once. A pack's `forms` is generic: each program that names it
+-//! compiles a copy of that pack's form readers, unless a crate below it already did. The program, its examples and its tests
+-//! share this crate's copy. A test that names a pack's `forms` and nothing else of this crate says `use host_home as _;`.
++//! Each host-forms crate compiles a group of the door's pack readers. [`linked`] puts
++//! them in registration order. The program, examples and tests can share the compiled readers.
+ 
+ mod companion;
+ mod inference;
+diff --git a/hosts/home/src/linked.rs b/hosts/home/src/linked.rs
+index eda360b..ee98d15 100644
+--- a/hosts/home/src/linked.rs
++++ b/hosts/home/src/linked.rs
+@@ -1,12 +1,6 @@
+ //! The packs this program links: each declaration with its body and forms, or a declaration alone.
+ //! The Gate keeps each linked body inert until the Owner installs it with `pack.install`.
+ 
+-// The path is said whole: tests and examples take this file in by its own path.
+-#[path = "linked/room.rs"]
+-mod room;
+-#[path = "linked/training.rs"]
+-mod training;
+-
+ use core_pack_api::{FormWalker, WorkTry};
+ use host_node::program::Linked;
+ use pack_model_wire::Wire;
+@@ -52,92 +46,92 @@ pub fn linked() -> Linked {
+         .pack(
+             pack_talk::declaration(),
+             pack_talk::body(),
+-            pack_talk::forms,
++            |forms| forms.register(host_forms_talk::talk),
+         )
+         .pack(
+             pack_notes::declaration(),
+             pack_notes::body(),
+-            pack_notes::forms,
++            |forms| forms.register(host_forms_memory::notes),
+         )
+         .pack(
+             pack_recall_ranking::declaration(),
+             pack_recall_ranking::body(),
+-            pack_recall_ranking::forms,
++            |forms| forms.register(host_forms_memory::recall_ranking),
+         )
+         .pack(
+             pack_memory_consolidation::declaration(),
+             pack_memory_consolidation::body(),
+-            pack_memory_consolidation::forms,
++            |forms| forms.register(host_forms_memory::memory_consolidation),
+         )
+         .pack(
+             pack_model_routing::declaration(),
+             pack_model_routing::body(),
+-            pack_model_routing::forms,
++            |forms| forms.register(host_forms_models::model_routing),
+         )
+         .pack(
+             pack_model_wire::declaration(Wire::Chat),
+             pack_model_wire::body(Wire::Chat),
+-            pack_model_wire::forms,
++            |forms| forms.register(host_forms_models::model_wire),
+         )
+         .pack(
+             pack_claim_extraction::declaration(),
+             pack_claim_extraction::body(),
+-            pack_claim_extraction::forms,
++            |forms| forms.register(host_forms_memory::claim_extraction),
+         )
+         .pack(
+             pack_agent_definitions::declaration(),
+             pack_agent_definitions::body(),
+-            pack_agent_definitions::forms,
++            |forms| forms.register(host_forms_models::agent_definitions),
+         )
+         .pack(
+             pack_agent_loop::declaration_at_the_door(),
+             pack_agent_loop::body_at_the_door(),
+-            pack_agent_loop::forms,
++            |forms| forms.register(host_forms_models::agent_loop),
+         )
+         .pack(
+             pack_tasks::declaration(),
+             pack_tasks::body(),
+-            pack_tasks::forms,
++            |forms| forms.register(host_forms_tasks::tasks),
+         )
+         .pack(
+             pack_program::declaration(),
+             pack_program::body(),
+-            pack_program::forms,
++            |forms| forms.register(host_forms_tasks::program),
+         )
+         .pack(
+             pack_code_mode::declaration(),
+             pack_code_mode::body(),
+-            pack_code_mode::forms,
++            |forms| forms.register(host_forms_tasks::code_mode),
+         )
+         .pack(
+             pack_context_board::declaration(),
+             pack_context_board::body(),
+-            pack_context_board::forms,
++            |forms| forms.register(host_forms_workspace::context_board),
+         )
+         .pack(
+             pack_lens::declaration(),
+             pack_lens::body(),
+-            pack_lens::forms,
++            |forms| forms.register(host_forms_workspace::lens),
+         )
+         .pack(
+             pack_artifacts::declaration(),
+             pack_artifacts::body(),
+-            pack_artifacts::forms,
++            |forms| forms.register(host_forms_workspace::artifacts),
+         )
+         .pack(
+             pack_model_wire::declaration(Wire::Responses),
+             pack_model_wire::body(Wire::Responses),
+-            pack_model_wire::forms,
++            |forms| forms.register(host_forms_models::model_wire),
+         )
+         .pack(
+             pack_model_wire::declaration(Wire::Messages),
+             pack_model_wire::body(Wire::Messages),
+-            pack_model_wire::forms,
++            |forms| forms.register(host_forms_models::model_wire),
+         )
+         .pack(
+             pack_model_library::declaration(),
+             pack_model_library::body(),
+-            pack_model_library::forms,
++            |forms| forms.register(host_forms_models::model_library),
+         )
+         .pack(
+             pack_budget_presets::declaration(),
+@@ -147,22 +141,22 @@ pub fn linked() -> Linked {
+         .pack(
+             pack_gpu_jobs::declaration(),
+             pack_gpu_jobs::body(),
+-            pack_gpu_jobs::forms,
++            |forms| forms.register(host_forms_compute::gpu_jobs),
+         )
+         .pack(
+             pack_linux_scope::declaration(),
+             pack_linux_scope::body(),
+-            pack_linux_scope::forms,
++            |forms| forms.register(host_forms_compute::linux_scope),
+         )
+         .pack(
+             pack_agent_dispatch::declaration(),
+             pack_agent_dispatch::body(),
+-            pack_agent_dispatch::forms,
++            |forms| forms.register(host_forms_models::agent_dispatch),
+         )
+         .pack(
+             pack_context_folding::declaration(),
+             pack_context_folding::body(),
+-            pack_context_folding::forms,
++            |forms| forms.register(host_forms_tasks::context_folding),
+         );
+     let rest = rest_of_the_tree();
+     home.compiled.extend(rest.compiled);
+@@ -174,17 +168,17 @@ pub fn linked() -> Linked {
+         .pack(
+             pack_timers::declaration(),
+             pack_timers::body(),
+-            pack_timers::forms,
++            |forms| forms.register(host_forms_tasks::timers),
+         )
+         .pack(
+             pack_room_participation::declaration(),
+             pack_room_participation::body(),
+-            room::forms,
++            |forms| forms.register(host_forms_talk::room),
+         )
+         .pack(
+             pack_storage_tiers::declaration(),
+             pack_storage_tiers::body(),
+-            pack_storage_tiers::forms,
++            |forms| forms.register(host_forms_workspace::storage_tiers),
+         );
+ 
+     // Keep the signed limits forms. At the door the input of the work entry is the core's
+@@ -208,7 +202,7 @@ fn rest_of_the_tree() -> Linked {
+         .pack(
+             pack_document_editing::declaration(),
+             pack_document_editing::body(),
+-            pack_document_editing::forms,
++            |forms| forms.register(host_forms_workspace::document_editing),
+         )
+         .pack(
+             pack_entity_resolution::declaration(),
+@@ -218,7 +212,7 @@ fn rest_of_the_tree() -> Linked {
+         .pack(
+             pack_experiment_loop::declaration(),
+             pack_experiment_loop::body(),
+-            training::experiment,
++            |forms| forms.register(host_forms_training::experiment),
+         )
+         .pack(
+             pack_grant_slate::declaration(),
+@@ -234,12 +228,12 @@ fn rest_of_the_tree() -> Linked {
+         .pack(
+             pack_local_inference::declaration(),
+             host_node::local_models::LocalInferenceBody::unavailable(),
+-            pack_local_inference::forms,
++            |forms| forms.register(host_forms_models::local_inference),
+         )
+         .pack(
+             pack_model_training::declaration(),
+             pack_model_training::body(),
+-            training::train,
++            |forms| forms.register(host_forms_training::train),
+         )
+         .pack(
+             pack_personal_asr::declaration(),
+@@ -254,12 +248,12 @@ fn rest_of_the_tree() -> Linked {
+         .pack(
+             pack_rented_machine_providers::runpod::declaration(),
+             pack_rented_machine_providers::runpod::body(),
+-            pack_rented_machine_providers::runpod::forms,
++            |forms| forms.register(host_forms_compute::runpod),
+         )
+         .pack(
+             pack_rented_machine_providers::rent_port::nebius::declaration(),
+             pack_rented_machine_providers::rent_port::nebius::body(),
+-            pack_rented_machine_providers::rent_port::nebius::forms,
++            |forms| forms.register(host_forms_compute::nebius),
+         )
+         .pack(
+             pack_sandbox_runner::declaration(),
+@@ -279,17 +273,17 @@ fn rest_of_the_tree() -> Linked {
+         .pack(
+             pack_skills::declaration(),
+             pack_skills::body(),
+-            training::skills,
++            |forms| forms.register(host_forms_training::skills),
+         )
+         .pack(
+             pack_source_import::declaration(),
+             pack_source_import::body(),
+-            pack_source_import::forms,
++            |forms| forms.register(host_forms_memory::source_import),
+         )
+         .pack(
+             pack_typed_judgments::declaration(),
+             pack_typed_judgments::body(),
+-            training::judge,
++            |forms| forms.register(host_forms_training::judge),
+         )
+         .pack(
+             pack_vault_federation::declaration(),
+@@ -315,7 +309,7 @@ fn rest_of_the_tree() -> Linked {
+         rest.pack(
+             pack_model_wire::declaration(wire),
+             pack_model_wire::body(wire),
+-            pack_model_wire::forms,
++            |forms| forms.register(host_forms_models::model_wire),
+         )
+     })
+ }
+diff --git a/hosts/node/Cargo.toml b/hosts/node/Cargo.toml
+index 1b1c67e..568dd74 100644
+--- a/hosts/node/Cargo.toml
++++ b/hosts/node/Cargo.toml
+@@ -15,6 +15,8 @@ name = "host-node"
+ test = false
+ 
+ [dependencies]
++host-form-codec = { path = "../form-codec" }
++host-forms-core = { path = "../forms-core" }
+ anyhow = "1"
+ base64 = "=0.22.1"
+ core-base = { workspace = true }
+diff --git a/hosts/node/src/forms.rs b/hosts/node/src/forms.rs
+index 5d8b903..304c2ee 100644
+--- a/hosts/node/src/forms.rs
++++ b/hosts/node/src/forms.rs
+@@ -26,6 +26,7 @@ use core_replica::copies::OpenForms;
+ use core_rows::memory::{ClaimBody, EdgeBody, EntityBody, RecordBody, TABLE_EDGE};
+ use core_rows::scope::Place;
+ use core_rows::store::{KindDecl, Shape};
++use host_form_codec::{Entries, Typed, model_ids};
+ use model_ids::ModelIds;
+ use serde::Serialize;
+ use serde::de::DeserializeOwned;
+@@ -33,7 +34,6 @@ use serde_json::{Map, Value};
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::sync::Arc;
+ 
+-mod model_ids;
+ mod setting_help;
+ mod unit_help;
+ mod view_sources;
+@@ -51,26 +51,11 @@ pub fn form_name(text: &str) -> Option<Name> {
+     Name::parse(text).ok()
+ }
+ 
+-/// The steps of one typed form.
+-#[derive(Clone)]
+-struct Typed {
+-    to_bytes: fn(Value) -> Result<Vec<u8>, String>,
+-    to_text: fn(&[u8]) -> Result<Value, String>,
+-    /// Writes out the short references in a call's JSON ([`ModelIds::write_out`]).
+-    write_out: fn(&ModelIds, &mut Value) -> Result<Option<model_ids::Unknown>, String>,
+-    /// The JSON of the form's bytes as a model reads it ([`ModelIds::write`]).
+-    to_model: fn(&[u8], &ModelIds) -> Option<Value>,
+-    /// The form's fields as a JSON Schema, read off its type ([`crate::shape::schema`]).
+-    schema: fn() -> Value,
+-    /// That schema, read once: a refused call and the check for fields the form does not have read it.
+-    read: std::sync::Arc<std::sync::OnceLock<Value>>,
++trait Take {
++    fn take(&self, model: &ModelIds, value: &Value) -> Result<Vec<u8>, NotTaken>;
+ }
+ 
+-impl Typed {
+-    fn fields(&self) -> &Value {
+-        self.read.get_or_init(self.schema)
+-    }
+-
++impl Take for Typed {
+     /// The bytes of `value`, whose short references are written out in it first.
+     fn take(&self, model: &ModelIds, value: &Value) -> Result<Vec<u8>, NotTaken> {
+         // Only the encoder sees expanded map keys. Diagnostics must use the
+@@ -171,39 +156,13 @@ fn canonical_setting_key(verb: &Name, args: &mut Value) {
+     }
+ }
+ 
+-fn text_to_bytes<T: Serialize + DeserializeOwned>(value: Value) -> Result<Vec<u8>, String> {
+-    let typed: T = serde_json::from_value(value).map_err(|e| e.to_string())?;
+-    postcard::to_allocvec(&typed).map_err(|e| e.to_string())
+-}
+-
+-fn bytes_to_text<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<Value, String> {
+-    let typed: T = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+-    serde_json::to_value(&typed).map_err(|e| e.to_string())
+-}
+-
+-fn bytes_to_model<T: Serialize + DeserializeOwned>(
+-    bytes: &[u8],
+-    model: &ModelIds,
+-) -> Option<Value> {
+-    model.write(&postcard::from_bytes::<T>(bytes).ok()?).ok()
+-}
+-
+ impl FormWalker for Forms {
+     fn form<T: Serialize + DeserializeOwned + 'static>(&mut self, name: Name) {
+-        self.typed.insert(
+-            name,
+-            Typed {
+-                to_bytes: text_to_bytes::<T>,
+-                to_text: bytes_to_text::<T>,
+-                write_out: ModelIds::write_out::<T>,
+-                to_model: bytes_to_model::<T>,
+-                schema: crate::shape::schema::<T>,
+-                read: Default::default(),
+-            },
+-        );
++        self.entries().form::<T>(name);
+     }
++
+     fn bytes(&mut self, name: Name) {
+-        self.bytes.insert(name);
++        self.entries().bytes(name);
+     }
+ }
+ 
+@@ -251,6 +210,15 @@ pub struct RpcFormBinding {
+ }
+ 
+ impl Forms {
++    fn entries(&mut self) -> Entries<'_> {
++        Entries::new(&mut self.typed, &mut self.bytes)
++    }
++
++    /// Apply an already compiled walk at the same position as a generic one.
++    pub fn register(&mut self, walk: fn(&mut Entries<'_>)) {
++        walk(&mut self.entries());
++    }
++
+     /// The core's forms and the forms of the packs `walks` lists, each walked once, with the verbs of the core's
+     /// declaration and of `compiled`.
+     pub fn of(core: &Declaration, compiled: &[Declaration], walks: &[WalkForms]) -> Forms {
+@@ -280,7 +248,7 @@ impl Forms {
+     /// program that only names forms needs (the door over MCP, for [`Forms::schema`]).
+     pub fn walked(walks: &[WalkForms]) -> Forms {
+         let mut forms = Forms::default();
+-        core_gate_bodies::forms::all(&mut forms);
++        forms.register(host_forms_core::all);
+         for walk in walks {
+             walk(&mut forms);
+         }
+diff --git a/hosts/node/src/lib.rs b/hosts/node/src/lib.rs
+index 1a62a12..acb3fd6 100644
+--- a/hosts/node/src/lib.rs
++++ b/hosts/node/src/lib.rs
+@@ -53,7 +53,7 @@ mod report_intake;
+ pub mod runner;
+ pub mod sandbox_run;
+ pub mod session_redaction;
+-pub mod shape;
++pub use host_form_codec::shape;
+ pub mod ts_compile;
+ pub mod typecheck;
+ pub mod update;
+diff --git a/tools/m2/README.md b/tools/m2/README.md
+index 9a85232..864954b 100644
+--- a/tools/m2/README.md
++++ b/tools/m2/README.md
+@@ -93,7 +93,7 @@ verbs of three packs (`notes.find`, `talk.read.room`, `memory.search` of the cor
+ the listed schema alone and answered done as the caller; each called without one field its schema marks required is
+ refused by that field's name, and each listed field given a value of another kind is refused by that field's name (so no
+ field is listed, renamed or marked required that the form does not make so); the seat's schemas are the Owner's. The
+-schema is read off the form's own type (`hosts/node/src/shape.rs`); a map whose key no stand-in fits (an id) still names
++schema is read off the form's own type (`hosts/form-codec/src/shape.rs`); a map whose key no stand-in fits (an id) still names
+ the type of its values.
+ 
+ `bash tools/m2/form_refusal.sh` (row hole-form-refusal): a refused call names the fields its form wants. Alone, in its own
+@@ -104,7 +104,7 @@ nested form) is refused `host.door_frame` and the text names every field of that
+ given; with a field the form does not have it is refused `host.door_frame`, naming that field and every field of the form;
+ the call made again from what the two refusals named is taken (the Gate answers it as the seat: done, or held for the
+ Owner by its own rule). After serde's sentence the refusal writes `; the form wants at <place> (...): <schema>`, the schema
+-of the place that failed in the rendering tools/list shows (`hosts/node/src/wants.rs`, over `hosts/node/src/shape.rs`);
++of the place that failed in the rendering tools/list shows (`hosts/node/src/wants.rs`, over `hosts/form-codec/src/shape.rs`);
+ the door's error data carries it as `at` and `wants`. A field the form does not have, which serde dropped unread, is
+ refused by name.
+ 
