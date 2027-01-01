@@ -260,10 +260,12 @@ pub(super) fn prepare(
     source: &Path,
     dir: &Path,
     args: &[OsString],
+    workers: usize,
 ) -> Result<(), String> {
     let mut command = Command::new("python3");
     command
         .args(["-I", "-B", "-c", include_str!("prime.py")])
+        .arg(workers.to_string())
         .arg(cargo)
         .arg(source)
         .arg(dir);

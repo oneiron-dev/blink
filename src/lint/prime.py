@@ -4,15 +4,20 @@ Run only when explicitly requested. The supplied source is never a Cargo
 target here. Publish only after Cargo cleans workspace and other local packages.
 """
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+from queue import Empty, SimpleQueue
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+
+# Linux FICLONE: share the extents of a whole file on Btrfs and XFS.
+FICLONE = 0x40049409
 
 
 def require(test, detail):
@@ -63,28 +68,171 @@ def separate_mounts(table, source, out):
                         "check and Clippy trees overlap through a mount, choose a separate --target-dir")
 
 
+def facts(s):
+    return (s.st_mode, s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+
 def tree(root):
-    files = {}
-    ids = set()
-    for folder, dirs, names in os.walk(root, onerror=fail):
-        for label in dirs + names:
-            p = Path(folder) / label
-            item = p.lstat()
-            if stat.S_ISDIR(item.st_mode):
-                continue
-            require(stat.S_ISREG(item.st_mode), "the check target must contain only ordinary files and directories")
-            files[p.relative_to(root)] = (item.st_size, item.st_mtime_ns, item.st_mode)
-            ids.add((item.st_dev, item.st_ino))
-    return files, ids
+    """Describe a tree through O_DIRECTORY | O_NOFOLLOW descriptors.
+
+    Returns the folders and files by relative name, each with its lstat result,
+    and the file identities. Each descriptor is closed before going deeper.
+    """
+    folders, files, ids = {}, {}, set()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def visit(path, rel, info):
+        require(stat.S_ISDIR(info.st_mode), "expected a real directory")
+        fd = os.open(path, flags)
+        try:
+            require(facts(os.fstat(fd)) == facts(info), "directory changed during the scan")
+            folders[rel] = info
+            with os.scandir(fd) as it:
+                entries = [entry.name for entry in it]
+            below = []
+            for name in entries:
+                item = os.lstat(name, dir_fd=fd)
+                if stat.S_ISDIR(item.st_mode):
+                    below.append((name, item))
+                    continue
+                require(stat.S_ISREG(item.st_mode),
+                        "the check target must contain only ordinary files and directories")
+                files[rel + name] = item
+                ids.add((item.st_dev, item.st_ino))
+        finally:
+            os.close(fd)
+        for name, item in below:
+            visit(os.path.join(path, name), rel + name + "/", item)
+    visit(str(root), "", os.lstat(root))
+    return folders, files, ids
 
 
-def fail(error):
-    raise error
+def unchanged(before, after):
+    """Compare two scans of the source, including every directory and ctime."""
+    return all(a.keys() == b.keys() and all(facts(s) == facts(b[name]) for name, s in a.items())
+               for a, b in zip(before[:2], after[:2]))
 
 
-def local_packages(cargo, clone, env, manifest_args):
+def same_copy(source, clone):
+    """Compare names, sizes, times and modes. The inodes must be new ones."""
+    (folders, files, ids), (copied_folders, copied, private) = source, clone
+    return (folders.keys() == copied_folders.keys() and files.keys() == copied.keys()
+            and all((s.st_size, s.st_mtime_ns, s.st_mode) ==
+                    (copied[name].st_size, copied[name].st_mtime_ns, copied[name].st_mode)
+                    for name, s in files.items())
+            and private.isdisjoint(ids))
+
+
+def copy_file(src, dst, s):
+    """Copy one scanned regular source file into a new private file."""
+    import fcntl
+    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        require(facts(os.fstat(fd)) == facts(s), "check target changed during copy")
+        out = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.ioctl(out, FICLONE, fd)
+            except OSError:
+                done = 0
+                try:
+                    while done < s.st_size:
+                        n = os.copy_file_range(fd, out, s.st_size - done, done, done)
+                        if not n:
+                            break
+                        done += n
+                except OSError:
+                    while done < s.st_size:
+                        part = os.pread(fd, min(1 << 20, s.st_size - done), done)
+                        if not part:
+                            break
+                        written = 0
+                        while written < len(part):
+                            n = os.pwrite(out, part[written:], done + written)
+                            if n <= 0:
+                                raise OSError("zero-byte write")
+                            written += n
+                        done += written
+                require(done == s.st_size, "check target changed during copy")
+            os.fchmod(out, stat.S_IMODE(s.st_mode))
+            os.utime(out, ns=(s.st_atime_ns, s.st_mtime_ns))
+        finally:
+            os.close(out)
+    finally:
+        os.close(fd)
+
+
+def replicate(source, clone, folders, files, workers):
+    """Like cp --reflink=auto -a of a scanned tree, on several threads.
+
+    The result is verified afterwards exactly as a cp copy would be.
+    """
+    for rel in folders:
+        path = os.path.join(clone, rel) if rel else clone
+        os.mkdir(path, 0o700)
+        os.chmod(path, 0o700)
+    first, links, jobs = {}, [], []
+    for rel, s in files.items():
+        key = (s.st_dev, s.st_ino)
+        if s.st_nlink > 1 and key in first:
+            # cp -a keeps hard links within the copied tree.
+            links.append((first[key], rel))
+            continue
+        first[key] = rel
+        jobs.append((rel, s))
+    pending = SimpleQueue()
+    for job in sorted(jobs, key=lambda j: -j[1].st_size):
+        pending.put(job)
+    failures = []
+
+    def drain():
+        while not failures:
+            try:
+                rel, s = pending.get_nowait()
+            except Empty:
+                return
+            try:
+                copy_file(os.path.join(source, rel), os.path.join(clone, rel), s)
+            except Exception as error:
+                failures.append(error)
+
+    # The caller copies too, so the total stays within the worker grant.
+    n = min(workers - 1, len(jobs))
+    with ThreadPoolExecutor(max_workers=max(n, 1)) as pool:
+        tasks = [pool.submit(drain) for _ in range(n)]
+        drain()
+        for task in tasks:
+            task.result()
+    if failures:
+        raise failures[0]
+    for origin, rel in links:
+        os.link(os.path.join(clone, origin), os.path.join(clone, rel), follow_symlinks=False)
+    # Modes and times last, deepest first, so read-only directories copy too.
+    for rel, s in reversed(folders.items()):
+        path = os.path.join(clone, rel) if rel else clone
+        os.chmod(path, stat.S_IMODE(s.st_mode))
+        os.utime(path, ns=(s.st_atime_ns, s.st_mtime_ns))
+
+
+def duplicate(source, clone, folders, files, workers):
+    if workers > 1 and len(files) >= 16:
+        replicate(str(source), str(clone), folders, files, workers)
+    else:
+        subprocess.run(["cp", "--reflink=auto", "-a", "--", source, clone],
+                       check=True, timeout=1200)
+
+
+def is_rmeta(rel):
+    return rel.endswith(".rmeta") and Path(rel.rsplit("/", 1)[-1]).suffix == ".rmeta"
+
+
+def local_packages(cargo, probe, env, manifest_args):
     """Return member names and extra local selectors, including patches and optional edges."""
     import tomllib
+    # Cargo and configured wrappers may write compiler facts or logs under
+    # CARGO_TARGET_DIR. Point this query at a separate staging directory so it
+    # never touches the clone being copied and verified.
+    env = dict(env, CARGO_CACHE_RUSTC_INFO="0")
 
     def query(*args):
         return subprocess.run([cargo, *args], env=env, stdin=subprocess.DEVNULL,
@@ -98,7 +246,7 @@ def local_packages(cargo, clone, env, manifest_args):
     metadata = json.loads(query("metadata", "--format-version=1", "--offline", "--locked",
                                 "--filter-platform", hosts[0].decode(), *manifest_args))
     require(metadata["version"] == 1 and isinstance(metadata["resolve"], dict)
-            and metadata["target_directory"] == metadata["build_directory"] == str(clone),
+            and metadata["target_directory"] == metadata["build_directory"] == str(probe),
             "Cargo must resolve the dependency graph in the private copy")
     workspace = Path(metadata["workspace_root"])
     lock = workspace / "Cargo.lock"
@@ -130,7 +278,7 @@ def package_dirs(files, profile, *kinds):
     """Read only the package directory name. Cargo owns cleanup and fingerprint contents."""
     names = set()
     for path in files:
-        parts = path.parts
+        parts = path.split("/")
         if len(parts) < 2 or parts[0] != profile or parts[1] not in kinds:
             continue
         require(len(parts) >= 4, "unexpected Cargo package directory")
@@ -142,7 +290,15 @@ def package_dirs(files, profile, *kinds):
     return names
 
 
-def work(cargo, source, out, *manifest):
+def clean_copy(cargo, env, names, options):
+    """Let one Cargo process clean the workspace and the other local packages."""
+    selectors = [arg for name in names for arg in ("--package", name)]
+    subprocess.run([cargo, "clean", "--offline", "--locked", "--workspace", *selectors, *options],
+                   env=env, stdout=sys.stderr, check=True, timeout=300)
+
+
+def work(cargo, source, out, *manifest, workers=1):
+    require(type(workers) is int and 1 <= workers <= 4, "unexpected worker count")
     require(sys.platform.startswith("linux"), "the check primer currently supports Linux")
     require(sys.version_info >= (3, 11), "the check primer needs Python 3.11 or later")
     source, out = Path(source), Path(out)
@@ -165,25 +321,21 @@ def work(cargo, source, out, *manifest):
         if directory.exists():
             require(not directory.samefile(source), "check target is also a destination ancestor")
     require(not os.path.lexists(out), "the Clippy target appeared before priming")
-    initial, original = tree(source)
+    initial = tree(source)
+    folders, files, original = initial
+    deps = profile + "/deps/"
     require((source / profile / ".fingerprint").is_dir() and (source / profile / "deps").is_dir()
-            and any(p.parent == Path(profile, "deps") and p.suffix == ".rmeta" and
-                    p.with_suffix(".rlib") not in initial for p in initial),
+            and any(name.startswith(deps) and "/" not in name[len(deps):] and is_rmeta(name)
+                    and name.removesuffix(".rmeta") + ".rlib" not in files for name in files),
             f"expected a completed {profile} check with metadata-only artifacts")
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(base.resolve() == base, "unexpected destination alias")
-    needed = sum(row[0] for row in initial.values())
+    needed = sum(s.st_size for s in files.values())
     require(shutil.disk_usage(base).free > needed + (1 << 30),
             "leave room for a full private copy and at least 1 GiB for new work")
     with tempfile.TemporaryDirectory(prefix=".check-", dir=base) as tmp:
         clone = Path(tmp) / "copy"
-        subprocess.run(["cp", "--reflink=auto", "-a", "--", source, clone],
-                       check=True, timeout=1200)
-        copied, private = tree(clone)
-        require(clone.resolve() == clone and clone.is_dir() and not clone.samefile(source)
-                and copied == initial and private.isdisjoint(original), "incomplete or linked copy")
-        require(tree(source) == (initial, original), "check target changed during copy")
-        clean = [cargo, "clean", "--offline", "--locked"]
+        probe = Path(tmp) / "meta"
         options = ["--target-dir", str(clone)]
         if fast:
             options.extend(["--config", 'profile.blink.inherits="dev"', "--profile", "blink"])
@@ -191,22 +343,38 @@ def work(cargo, source, out, *manifest):
         options.extend(manifest_args)
         env = dict(os.environ, CARGO_TARGET_DIR=str(clone), CARGO_BUILD_TARGET_DIR=str(clone),
                    CARGO_BUILD_BUILD_DIR=str(clone))
-        subprocess.run([*clean, "--workspace", *options], env=env, stdout=sys.stderr,
-                       check=True, timeout=300)
-        members, extras = local_packages(cargo, clone, env, manifest_args)
-        require(members & package_dirs(initial, profile, ".fingerprint"),
-                "expected at least one workspace fingerprint in the check target")
-        if extras:
-            selectors = [arg for name in extras for arg in ("--package", name)]
-            subprocess.run([*clean, *selectors, *options], env=env, stdout=sys.stderr,
-                           check=True, timeout=300)
-        remains, private = tree(clone)
+        meta_env = dict(os.environ, CARGO_TARGET_DIR=str(probe), CARGO_BUILD_TARGET_DIR=str(probe),
+                        CARGO_BUILD_BUILD_DIR=str(probe))
+        # With more than one worker a single side thread reads the package
+        # graph during the copy, then repeats the source scan during cleanup.
+        # The copy leaves that thread its share of the grant. Leaving the pool
+        # waits for it, so nothing outlives the temporary directory. A single
+        # worker runs the same steps one by one.
+        with ThreadPoolExecutor(max_workers=1) as side:
+            def start(task, *args):
+                if workers > 1:
+                    return side.submit(task, *args).result
+                value = task(*args)
+                return lambda: value
+
+            graph = start(local_packages, cargo, probe, meta_env, manifest_args)
+            duplicate(source, clone, folders, files, max(1, workers - 1))
+            require(clone.resolve() == clone and clone.is_dir() and not clone.samefile(source)
+                    and same_copy(initial, tree(clone)), "incomplete or linked copy")
+            again = start(tree, source)
+            members, extras = graph()
+            require(members & package_dirs(files, profile, ".fingerprint"),
+                    "expected at least one workspace fingerprint in the check target")
+            clean_copy(cargo, env, extras, options)
+            require(unchanged(initial, again()), "check target changed during copy")
+        _, remains, private = tree(clone)
+        # This last source scan starts only after Cargo has finished.
         require(clone.resolve() == clone and private.isdisjoint(original) and
-                tree(source) == (initial, original), "clone cleanup or source integrity failed")
+                unchanged(initial, tree(source)), "clone cleanup or source integrity failed")
         require(members.union(extras).isdisjoint(package_dirs(remains, profile, ".fingerprint", "build")),
                 "Cargo left a local package fingerprint or build product in the copy")
-        require(any(p.parts[0] == profile and p.suffix == ".rmeta" for p in remains),
-                "Cargo left no reusable metadata")
+        require(any(name.startswith(profile + "/") and is_rmeta(name)
+                    for name in remains), "Cargo left no reusable metadata")
         # A second job may have started real Clippy or finished another copy.
         # Refuse to replace anything it created, even an empty directory.
         ident = clone.stat()
@@ -215,9 +383,16 @@ def work(cargo, source, out, *manifest):
                 "another job won the selection, retry without --prime-from-check")
 
 
+def cli(argv):
+    # This private count comes from Blink's limits. It is never part of the
+    # Cargo arguments or of the environment passed to build scripts.
+    require(argv and argv[0] in ("1", "2", "3", "4"), "unexpected worker count")
+    work(*argv[1:], workers=int(argv[0]))
+
+
 if __name__ == "__main__":
     try:
-        work(*sys.argv[1:])
+        cli(sys.argv[1:])
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"Blink could not prepare a private check copy ({error}). "
               "For a cold start choose a separate base and omit --prime-from-check.", file=sys.stderr)

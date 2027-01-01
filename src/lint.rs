@@ -148,12 +148,13 @@ fn literal(dir: &Path) -> Result<(), String> {
 // replay spurious warnings. Give each selection a separate Cargo namespace.
 // Output style and scheduling don't change the primary set. Cargo still checks
 // all source files, toolchain inputs, feature resolution and lint levels.
+// Also returns the workspace directory that the invocation names.
 fn selection(
     cwd: &Path,
     root: &Path,
     args: &[OsString],
     settings: &Settings,
-) -> Result<String, String> {
+) -> Result<(String, PathBuf), String> {
     let mut selected = Vec::new();
     // Cargo's named target and package selectors are additive. Canonicalize
     // only these values in the key. Forward the exact original arguments.
@@ -297,12 +298,11 @@ fn selection(
     if let Some(invoked) = resolved.filter(|path| path != &file) {
         hash.update(fs::read(invoked).map_err(|e| format!("cannot read member manifest: {e}"))?);
     }
-    Ok(format!("v2-{:x}", hash.finalize()))
+    Ok((format!("v2-{:x}", hash.finalize()), base))
 }
 
 fn directory(
-    cwd: &Path,
-    root: &Path,
+    workspace: &Path,
     s: &Settings,
     tail: &[OsString],
     scope: &str,
@@ -315,16 +315,8 @@ fn directory(
     }
     let base = if let Some(dir) = &s.target_dir {
         dir.clone()
-    } else if let Some(manifest) = settings::option(tail, "--manifest-path") {
-        let file = cwd.join(manifest);
-        let parent = file
-            .parent()
-            .ok_or("expected a manifest file")?
-            .canonicalize()
-            .map_err(|e| format!("manifest directory: {e}"))?;
-        cli::workspace(&parent).join("target")
     } else {
-        root.join("target")
+        workspace.join("target")
     };
     literal(&base)?;
     if !base.is_absolute() {
@@ -410,8 +402,8 @@ pub fn run(mut c: Cli, cwd: &Path, root: &Path) -> Result<ExitCode, String> {
             "cannot determine the Clippy policy. Use cargo clippy with a fresh target".into(),
         );
     }
-    let scope = selection(cwd, root, &args, &s)?;
-    let dir = directory(cwd, root, &s, &c.tail, &scope)?;
+    let (scope, workspace) = selection(cwd, root, &args, &s)?;
+    let dir = directory(&workspace, &s, &c.tail, &scope)?;
     snapshot.validate(&s, cwd, root, &dir, c.print)?;
     if let Some(from) = &source {
         prime::check(&s, from, &dir)?;
@@ -477,7 +469,7 @@ pub fn run(mut c: Cli, cwd: &Path, root: &Path) -> Result<ExitCode, String> {
     let visit = snapshot.enter(&exe, &dir, &args, workers)?;
     if let Some(from) = source.filter(|_| prime_now && !matches!(visit, snapshot::Visit::Restored))
     {
-        prime::prepare(&exe, &from, &dir, &args)?;
+        prime::prepare(&exe, &from, &dir, &args, workers)?;
     }
     if let snapshot::Visit::Capture(before) = visit {
         let status = cmd

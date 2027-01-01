@@ -2021,6 +2021,623 @@ print(snap["cli"](sys.argv[4:]))
         }
         files
     }
+
+    mod primer {
+        use super::*;
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::path::Path;
+
+        const PRIMER: &str = include_str!("../src/lint/prime.py");
+        // Runs the primer with one fault injected at a fixed point.
+        const FAULT: &str = r##"import os, sys, threading
+from pathlib import Path
+
+prime = {"__name__": "blink_primer_fault"}
+exec(compile(sys.argv[1], "prime.py", "exec"), prime)
+kind = sys.argv[2]
+copy, clean, scan = prime["duplicate"], prime["clean_copy"], prime["tree"]
+w3_done = threading.Event()
+source_scans = 0
+scan_lock = threading.Lock()
+
+
+def tree(root):
+    global source_scans
+    result = scan(root)
+    if str(root) == source_root:
+        with scan_lock:
+            source_scans += 1
+            if source_scans >= 2:
+                w3_done.set()
+    return result
+
+
+def smallest(root):
+    return min((p for p in Path(root).rglob("*.d")), key=str)
+
+
+def grow(path):
+    with open(path, "ab") as f:
+        f.write(b"# changed\n")
+
+
+def duplicate(source, clone, *rest):
+    if kind == "before-copy":
+        grow(smallest(source))
+    copy(source, clone, *rest)
+    if kind == "after-copy":
+        grow(smallest(source))
+    elif kind == "new-directory":
+        (Path(source)/"debug/added").mkdir()
+    elif kind == "copy":
+        grow(smallest(clone))
+    elif kind == "linked":
+        path = smallest(clone)
+        path.unlink()
+        os.link(smallest(source), path)
+
+
+def clean_copy(*args):
+    if kind != "no-cleanup":
+        clean(*args)
+    if kind == "after-cleanup":
+        assert w3_done.wait(30), "W3 did not finish before W5 fault injection"
+        grow(smallest(source_root))
+    elif kind == "bare-rmeta-w4":
+        clone = Path(args[3][1])
+        for folder, _, names in os.walk(clone / "debug"):
+            for name in names:
+                if name.endswith(".rmeta"):
+                    (Path(folder) / name).unlink()
+        other = clone / "debug/other"
+        other.mkdir(parents=True, exist_ok=True)
+        (other / ".rmeta").write_bytes(b"bare")
+
+
+source_root = sys.argv[5]
+prime["duplicate"], prime["clean_copy"], prime["tree"] = duplicate, clean_copy, tree
+try:
+    prime["cli"](sys.argv[3:])
+except ValueError as error:
+    print(error, file=sys.stderr)
+    sys.exit(2)
+"##;
+        // Copies a fixed tree with every copy method and checks each fact.
+        const COPY: &str = r##"import errno, fcntl, os, shutil, stat, sys, tempfile
+from pathlib import Path
+
+prime = {"__name__": "blink_primer_copy"}
+exec(compile(sys.argv[1], "prime.py", "exec"), prime)
+base = Path(sys.argv[2]).resolve(strict=True)
+source = base/"source"
+sizes = [0, 1, 4096, 65537, 1024 * 1024 + 3, 2 * 1024 * 1024 + 7]
+folders = ["debug", "debug/deps", "debug/odd name \u00e9", "debug/readonly", "debug/empty"]
+for f in folders:
+    (source/f).mkdir(parents=True)
+for i in range(40):
+    p = source/folders[i % 4]/f"out-{i:02d}"
+    p.write_bytes(bytes([i + 1]) * sizes[i % len(sizes)])
+    os.chmod(p, [0o644, 0o755, 0o600, 0o444][i % 4])
+    os.utime(p, ns=(1_600_000_000_000_000_000, 1_600_000_000_123_456_789 + i))
+(Path(os.fsdecode(os.fsencode(str(source/"debug/deps")) + b"/raw-\xff"))).write_bytes(b"raw")
+os.link(source/"debug/readonly/out-03", source/"debug/deps/linked")
+os.chmod(source/"debug/readonly", 0o500)
+os.utime(source/"debug/deps", ns=(1, 1_500_000_000_000_000_001))
+initial = prime["tree"](source)
+folders, files, _ = initial
+assert len(files) == 42 and len(folders) == 6
+
+
+def refuse(code):
+    def call(*_):
+        raise OSError(code, os.strerror(code))
+    return call
+
+
+def verify(copy, label):
+    assert prime["same_copy"](initial, prime["tree"](copy)), label
+    for rel, s in files.items():
+        assert (source/rel).read_bytes() == (copy/rel).read_bytes(), (label, rel)
+    for rel, s in folders.items():
+        t = os.lstat(copy/rel)
+        assert (t.st_mode, t.st_mtime_ns) == (s.st_mode, s.st_mtime_ns), (label, rel)
+    assert os.lstat(copy/"debug/readonly/out-03").st_ino == os.lstat(copy/"debug/deps/linked").st_ino
+    assert prime["unchanged"](initial, prime["tree"](source)), label
+    os.chmod(copy/"debug/readonly", 0o700)
+
+
+def partial(fd, out, size, *at):
+    # The first bytes arrive, then the file system refuses the rest.
+    if at[0]:
+        raise OSError(errno.EXDEV, "cross-device")
+    return real[1](fd, out, min(size, 4096), *at)
+
+
+real = fcntl.ioctl, os.copy_file_range, os.pwrite
+cross = refuse(errno.EXDEV)
+methods = {"clone": real[:2], "range": (cross, real[1]), "read": (cross, cross), "resume": (cross, partial)}
+for name, (fcntl.ioctl, os.copy_file_range) in methods.items():
+    for workers in (2, 3, 4):
+        copy = base/f"{name}-{workers}"
+        prime["replicate"](str(source), str(copy), folders, files, workers)
+        verify(copy, (name, workers))
+
+# Short writes are continued, and a write without progress is an error.
+fcntl.ioctl, os.copy_file_range = cross, cross
+os.pwrite = lambda fd, data, at: real[2](fd, data[:70_000], at)
+prime["replicate"](str(source), str(base/"short"), folders, files, 4)
+verify(base/"short", "short")
+os.pwrite = lambda *_: 0
+try:
+    prime["replicate"](str(source), str(base/"stuck"), folders, files, 4)
+except OSError as error:
+    assert str(error) == "zero-byte write", error
+else:
+    raise AssertionError("accepted a write without progress")
+fcntl.ioctl, os.copy_file_range, os.pwrite = real
+
+# A single worker and small trees use cp.
+prime["duplicate"](source, base/"cp", folders, files, 1)
+verify(base/"cp", "cp")
+
+# A second file system, when the host has one, without any replacement.
+shm = Path("/dev/shm")
+if shm.is_dir() and os.access(shm, os.W_OK) and shm.stat().st_dev != base.stat().st_dev:
+    with tempfile.TemporaryDirectory(dir=shm, prefix="blink-copy-") as other:
+        prime["replicate"](str(source), other + "/copy", folders, files, 4)
+        verify(Path(other)/"copy", "cross")
+
+# Changed, replaced and linked sources are refused.
+victim = source/"debug/deps/out-01"
+for change in ("grow", "replace", "link"):
+    kept = base/"kept"
+    shutil.copy2(victim, kept)
+    before = prime["tree"](source)
+    if change == "grow":
+        with open(victim, "ab") as f:
+            f.write(b"x")
+    else:
+        victim.unlink()
+        shutil.copy2(kept, victim) if change == "replace" else victim.symlink_to(kept)
+    try:
+        prime["replicate"](str(source), str(base/change), before[0], before[1], 4)
+    except (ValueError, OSError):
+        pass
+    else:
+        raise AssertionError(change)
+    if change == "link":
+        try:
+            prime["tree"](source)
+        except ValueError as error:
+            assert "only ordinary files" in str(error), error
+        else:
+            raise AssertionError("followed a link")
+    else:
+        assert not prime["unchanged"](before, prime["tree"](source)), change
+for argv in ([], ["0"], ["5"], ["04"], [""]):
+    try:
+        prime["cli"](argv)
+    except ValueError as error:
+        assert str(error) == "unexpected worker count", error
+    else:
+        raise AssertionError(argv)
+print("ok")
+"##;
+
+        // Read-only directories would stop the removal of a project.
+        struct Writable(Vec<PathBuf>);
+        impl Drop for Writable {
+            fn drop(&mut self) {
+                let _ = Command::new("chmod")
+                    .args(["-R", "u+rwx"])
+                    .args(&self.0)
+                    .status();
+            }
+        }
+
+        #[test]
+        fn every_copy_method_keeps_the_checked_tree() {
+            let out = Project::new("primer-copy");
+            let _open = Writable(vec![out.0.clone()]);
+            let scratch = out.0.join("scratch");
+            fs::create_dir(&scratch).unwrap();
+            let run = Command::new("python3")
+                .args(["-I", "-B", "-c", COPY, PRIMER])
+                .arg(&scratch)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(run.status.success(), "{stderr}");
+            assert_eq!(run.stdout, b"ok\n");
+        }
+
+        // A workspace with two members, an excluded local package with a
+        // build script and a registry package from a directory source.
+        fn checked(test: &str) -> Option<(Bed, PathBuf)> {
+            let bed = Bed::new(test)?;
+            let vendor = bed.out.0.join("vendor/stable");
+            for dir in [
+                bed.p.0.join("member/src"),
+                bed.p.0.join("aside/src"),
+                vendor.join("src"),
+            ] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            let package = |name: &str, rest: &str| {
+                format!("[package]\nname='{name}'\nversion='1.0.0'\nedition='2021'\n{rest}")
+            };
+            fs::write(vendor.join("Cargo.toml"), package("stable", "")).unwrap();
+            fs::write(vendor.join("src/lib.rs"), "pub fn s() -> u8 { 1 }\n").unwrap();
+            fs::write(
+                vendor.join(".cargo-checksum.json"),
+                format!("{{\"files\":{{}},\"package\":\"{:064}\"}}", 0),
+            )
+            .unwrap();
+            fs::write(
+                bed.out.0.join("home/config.toml"),
+                format!(
+                    "[source.crates-io]\nreplace-with='local'\n[source.local]\ndirectory='{}'\n",
+                    bed.out.0.join("vendor").display()
+                ),
+            )
+            .unwrap();
+            bed.p.write(
+                "Cargo.toml",
+                &package(
+                    "lint_demo",
+                    "[dependencies]\nmember={path='member'}\naside={path='aside'}\nstable='1'\n\
+                     [workspace]\nmembers=['member']\nexclude=['aside']\n",
+                ),
+            );
+            bed.p.write(
+                "member/Cargo.toml",
+                &package("member", "[dependencies]\nstable='1'\n"),
+            );
+            bed.p.write(
+                "member/src/lib.rs",
+                "pub fn m(v: &Vec<u8>) -> usize {\n    v.len() + stable::s() as usize\n}\n",
+            );
+            bed.p.write("aside/Cargo.toml", &package("aside", ""));
+            bed.p.write("aside/build.rs", "fn main() {}\n");
+            bed.p
+                .write("aside/src/lib.rs", "pub fn a(b: bool) -> bool { b }\n");
+            bed.append(
+                "src/lib.rs",
+                "pub fn all() -> usize {\n    member::m(&vec![stable::s()]) + aside::a(true) as usize\n}\n",
+            );
+            fs::remove_file(bed.p.0.join("Cargo.lock")).unwrap();
+            let check = bed.out.0.join("check");
+            for args in [
+                vec!["generate-lockfile", "--offline"],
+                vec!["check", "--workspace", "--all-targets", "--locked"],
+            ] {
+                let mut cmd = Command::new(env!("CARGO"));
+                bed.env(&mut cmd).env("CARGO_TARGET_DIR", &check);
+                Project::checked(cmd.args(args), 0);
+            }
+            // Cargo leaves these alone. Blink has to copy them faithfully.
+            let sealed = check.join("debug/readonly");
+            fs::create_dir(&sealed).unwrap();
+            fs::write(sealed.join("kept"), "kept").unwrap();
+            fs::hard_link(sealed.join("kept"), check.join("debug/linked")).unwrap();
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(0o500)).unwrap();
+            assert!(walk(&check).len() >= 16);
+            Some((bed, check))
+        }
+
+        type Facts = (u32, u64, i64, i64, u64, u64, Option<Vec<u8>>);
+
+        fn snapshot(root: &Path) -> BTreeMap<PathBuf, Facts> {
+            fn visit(root: &Path, path: &Path, all: &mut BTreeMap<PathBuf, Facts>) {
+                let s = fs::symlink_metadata(path).unwrap();
+                let data = s.is_file().then(|| fs::read(path).unwrap());
+                let name = path.strip_prefix(root).unwrap().to_owned();
+                let size = if s.is_file() { s.size() } else { 0 };
+                let facts = (
+                    s.mode(),
+                    size,
+                    s.mtime(),
+                    s.mtime_nsec(),
+                    s.dev(),
+                    s.ino(),
+                    data,
+                );
+                all.insert(name, facts);
+                if s.is_dir() {
+                    for entry in fs::read_dir(path).unwrap() {
+                        visit(root, &entry.unwrap().path(), all);
+                    }
+                }
+            }
+            let mut all = BTreeMap::new();
+            visit(root, root, &mut all);
+            all
+        }
+
+        fn packages(root: &Path, kind: &str) -> Vec<String> {
+            let mut names: Vec<_> = fs::read_dir(root.join("debug").join(kind))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .map(|n| n.rsplit_once('-').unwrap().0.to_owned())
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        }
+
+        // Call the primer exactly as Blink does, with any worker count.
+        fn prime(
+            bed: &Bed,
+            fault: Option<&str>,
+            workers: &str,
+            source: &Path,
+        ) -> (PathBuf, Output) {
+            let base = bed.slot().join("blink-clippy");
+            let out = base.join(format!("v2-{:064}", 0));
+            let mut cmd = Command::new("python3");
+            bed.env(&mut cmd).args(["-I", "-B", "-c"]);
+            match fault {
+                None => cmd.arg(PRIMER),
+                Some(kind) => cmd.args([FAULT, PRIMER, kind]),
+            };
+            cmd.args([workers, env!("CARGO")]).arg(source).arg(&out);
+            (out, cmd.output().unwrap())
+        }
+
+        #[test]
+        fn primed_clippy_matches_fresh_cargo_and_reuses_the_registry() {
+            let Some((bed, check)) = checked("primer-e2e") else {
+                return;
+            };
+            let _open = Writable(vec![bed.out.0.clone()]);
+            let base = bed.oracle("oracle");
+            for (target, lint) in [("lint_demo", "needless_bool"), ("lint_demo", "ptr_arg")] {
+                assert!(
+                    base.iter()
+                        .any(|d| d.contains(target) && d.contains(&format!("clippy::{lint}"))),
+                    "{base:?}"
+                );
+            }
+            let before = snapshot(&check);
+            for jobs in ["-j1", "-j4"] {
+                let run = bed.blink(&[
+                    jobs.as_ref(),
+                    "--prime-from-check".as_ref(),
+                    check.as_os_str(),
+                ]);
+                assert_eq!(diagnostics(&run.stdout), base, "{jobs}");
+                // Only the registry package is taken from the check.
+                let mut fresh = BTreeMap::new();
+                for line in run.stdout.split(|b| *b == b'\n') {
+                    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                        continue;
+                    };
+                    if v["reason"] == "compiler-artifact" {
+                        let name = v["target"]["name"].as_str().unwrap().to_owned();
+                        let all = fresh.entry(name).or_insert(true);
+                        *all &= v["fresh"].as_bool().unwrap();
+                    }
+                }
+                for (name, expected) in [
+                    ("stable", true),
+                    ("member", false),
+                    ("aside", false),
+                    ("lint_demo", false),
+                ] {
+                    assert_eq!(fresh.get(name), Some(&expected), "{jobs} {name} {fresh:?}");
+                }
+                assert!(snapshot(&check) == before, "changed check target");
+                Writable(vec![bed.slot()]);
+                bed.clear();
+            }
+        }
+
+        #[test]
+        fn primer_cleans_local_packages_in_a_private_copy() {
+            let Some((bed, check)) = checked("primer-copy-facts") else {
+                return;
+            };
+            let _open = Writable(vec![bed.out.0.clone()]);
+            let before = snapshot(&check);
+            let known = packages(&check, ".fingerprint");
+            assert_eq!(known, ["aside", "lint_demo", "member", "stable"]);
+            assert_eq!(packages(&check, "build"), ["aside"]);
+            let mut results = Vec::new();
+            for workers in ["1", "2", "3", "4"] {
+                let (out, run) = prime(&bed, None, workers, &check);
+                let stderr = String::from_utf8_lossy(&run.stderr);
+                assert!(run.status.success(), "{workers} {stderr}");
+                assert_eq!(packages(&out, ".fingerprint"), ["stable"]);
+                assert!(packages(&out, "build").is_empty());
+                let copy = snapshot(&out);
+                let inodes = |tree: &BTreeMap<PathBuf, Facts>| {
+                    tree.values()
+                        .map(|f| (f.4, f.5))
+                        .collect::<std::collections::BTreeSet<_>>()
+                };
+                assert!(inodes(&copy).is_disjoint(&inodes(&before)));
+                // What Cargo keeps has the exact bytes, mode and time.
+                let mut kept = 0;
+                for (path, facts) in &copy {
+                    if facts.6.is_some() && path.starts_with("debug/deps") {
+                        let old = &before[path];
+                        assert_eq!((facts.0, facts.2, facts.3), (old.0, old.2, old.3));
+                        assert!(facts.6 == old.6, "{}", path.display());
+                        let name = path.file_name().unwrap().to_str().unwrap();
+                        assert!(name.contains("stable-"), "{name}");
+                        kept += name.ends_with(".rmeta") as usize;
+                    }
+                }
+                assert_eq!(kept, 1);
+                let (sealed, file) = (Path::new("debug/readonly"), Path::new("debug/linked"));
+                assert_eq!(copy[sealed].0 & 0o7777, 0o500);
+                assert_eq!(copy[sealed].2, before[sealed].2);
+                assert_eq!(copy[&sealed.join("kept")].5, copy[file].5);
+                assert!(snapshot(&check) == before, "changed check target");
+                results.push(copy.into_keys().collect::<Vec<_>>());
+                let parent = out.parent().unwrap();
+                assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+                // A second primer never replaces a selection.
+                let (_, again) = prime(&bed, None, workers, &check);
+                assert!(!again.status.success());
+                Writable(vec![bed.slot()]);
+                bed.clear();
+            }
+            assert!(results.windows(2).all(|pair| pair[0] == pair[1]));
+        }
+
+        #[test]
+        fn primer_receives_the_worker_count_first() {
+            let p = Project::new("primer-argv");
+            let out = Project::new("primer-argv-stubs");
+            p.write("Cargo.lock", "version = 4\n");
+            let source = out.0.join("check");
+            fs::create_dir(&source).unwrap();
+            let stub = out.0.join("python3");
+            out.write(
+                "python3",
+                "#!/bin/sh\nshift 4\nprintf '%s\\n' \"$@\" > \"$TRACE\"\nexit 1\n",
+            );
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+            let trace = out.0.join("trace");
+            for (jobs, most) in [("-j1", 1), ("-j2", 2), ("-j12", 4)] {
+                let command = |plan: bool| {
+                    let mut cmd = p.command();
+                    cmd.env("BLINK_MEMORY_MIB", "7168")
+                        .env("PATH", &out.0)
+                        .env("TRACE", &trace)
+                        .args(plan.then_some("--plan"))
+                        .args([jobs, "--target-dir"])
+                        .arg(out.0.join("lint"))
+                        .arg("--prime-from-check")
+                        .arg(&source)
+                        .args(LOCKED);
+                    cmd
+                };
+                let plan = Project::checked(&mut command(true), 0);
+                let plan: Value = serde_json::from_slice(&plan.stdout).unwrap();
+                let grant = plan["jobs"]["effective"].as_u64().unwrap();
+                let workers = grant.min(plan["limits"]["cpu"].as_u64().unwrap()).min(4);
+                assert!((1..=most).contains(&workers));
+                let run = command(false).output().unwrap();
+                assert!(!run.status.success());
+                let seen = fs::read_to_string(&trace).unwrap();
+                let expected = [
+                    workers.to_string().as_str(),
+                    env!("CARGO"),
+                    source.to_str().unwrap(),
+                    plan["output_dir"].as_str().unwrap(),
+                ]
+                .join("\n");
+                assert_eq!(seen.trim_end(), expected);
+            }
+        }
+
+        #[test]
+        fn primer_faults_never_create_a_selection() {
+            let Some((bed, check)) = checked("primer-faults") else {
+                return;
+            };
+            let _open = Writable(vec![bed.out.0.clone()]);
+            let donor = bed.out.0.join("donor");
+            let renew = || {
+                if donor.exists() {
+                    Writable(vec![donor.clone()]);
+                    fs::remove_dir_all(&donor).unwrap();
+                }
+                Project::checked(Command::new("cp").arg("-a").args([&check, &donor]), 0);
+            };
+            let refused = |fault: Option<&str>, workers: &str, reason: &str| {
+                let (out, run) = prime(&bed, fault, workers, &donor);
+                let stderr = String::from_utf8_lossy(&run.stderr);
+                assert_eq!(run.status.code(), Some(2), "{fault:?} {workers} {stderr}");
+                assert!(stderr.contains(reason), "{fault:?} {workers} {stderr}");
+                // Neither a selection nor a partial copy is left behind.
+                assert!(fs::symlink_metadata(&out).is_err());
+                let parent = out.parent().unwrap();
+                if parent.exists() {
+                    assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+                }
+            };
+            for workers in ["1", "4"] {
+                for (fault, reason) in [
+                    ("before-copy", "copy"),
+                    ("after-copy", "check target changed during copy"),
+                    ("new-directory", "check target changed during copy"),
+                    ("copy", "incomplete or linked copy"),
+                    ("linked", "incomplete or linked copy"),
+                    ("no-cleanup", "Cargo left a local package fingerprint"),
+                    ("after-cleanup", "source integrity failed"),
+                    ("bare-rmeta-w4", "Cargo left no reusable metadata"),
+                ] {
+                    renew();
+                    refused(Some(fault), workers, reason);
+                }
+                // A target without a finished check (including a bare `.rmeta` file).
+                let incomplete = "expected a completed debug check";
+                renew();
+                fs::remove_dir_all(donor.join("debug/.fingerprint")).unwrap();
+                refused(None, workers, incomplete);
+                renew();
+                for path in walk(&donor.join("debug/deps")) {
+                    if path.extension().is_some_and(|e| e == "rmeta") {
+                        fs::remove_file(path).unwrap();
+                    }
+                }
+                refused(None, workers, incomplete);
+                fs::write(donor.join("debug/deps/.rmeta"), b"bare").unwrap();
+                refused(None, workers, incomplete);
+                renew();
+                std::os::unix::fs::symlink("linked", donor.join("debug/alias")).unwrap();
+                refused(None, workers, "only ordinary files and directories");
+                // A lock file that does not fit the workspace stops Cargo's
+                // graph query while the copy is being made.
+                renew();
+                let lock = fs::read(bed.p.0.join("Cargo.lock")).unwrap();
+                bed.p.write("Cargo.lock", "version = 4\n");
+                refused(None, workers, "Blink could not prepare");
+                fs::write(bed.p.0.join("Cargo.lock"), lock).unwrap();
+                // A compiler wrapper that creates and logs inside CARGO_TARGET_DIR
+                // during cargo metadata must not race copy/W2 on the cloned target.
+                renew();
+                let wrapper = bed.out.0.join(format!("log-wrapper-{workers}.sh"));
+                let wrap_trace = bed.out.0.join(format!("log-wrapper-{workers}.trace"));
+                let _ = fs::remove_file(&wrap_trace);
+                fs::write(
+                    &wrapper,
+                    "#!/bin/sh\nset -eu\nif [ -n \"${CARGO_TARGET_DIR:-}\" ]; then\n  mkdir -p \"$CARGO_TARGET_DIR\"\n  printf 'wrap\\n' >> \"$CARGO_TARGET_DIR/wrapper.log\"\n  printf '%s\\n' \"$CARGO_TARGET_DIR\" >> \"$WRAP_TRACE\"\nfi\nexec \"$@\"\n",
+                )
+                .unwrap();
+                fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+                let wrap_out = bed
+                    .slot()
+                    .join("blink-clippy")
+                    .join(format!("v2-{}", "b".repeat(64)));
+                let mut wrap_cmd = Command::new("python3");
+                bed.env(&mut wrap_cmd)
+                    .env("RUSTC_WRAPPER", &wrapper)
+                    .env("WRAP_TRACE", &wrap_trace)
+                    .args(["-I", "-B", "-c", PRIMER, workers, env!("CARGO")])
+                    .arg(&donor)
+                    .arg(&wrap_out);
+                let wrap_run = wrap_cmd.output().unwrap();
+                assert!(
+                    wrap_run.status.success(),
+                    "logging wrapper failed at workers={workers}: {}",
+                    String::from_utf8_lossy(&wrap_run.stderr)
+                );
+                assert!(wrap_out.is_dir());
+                let trace_text = fs::read_to_string(&wrap_trace).unwrap();
+                assert!(
+                    trace_text.lines().any(|line| line.ends_with("/meta")),
+                    "expected metadata probe to run isolated in /meta: {trace_text}"
+                );
+                Writable(vec![wrap_out.clone()]);
+                fs::remove_dir_all(&wrap_out).unwrap();
+            }
+        }
+    }
 }
 
 #[test]

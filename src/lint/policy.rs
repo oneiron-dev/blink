@@ -1,7 +1,7 @@
 //! Input files that can affect which crates and which Clippy rules are active.
 //! Reading the manifests keeps --plan free of Cargo invocations or writes.
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -91,24 +91,74 @@ fn has_manifest(dir: &Path) -> Result<bool, String> {
     Err(format!("uncertain manifest {}. {FRESH}", path.display()))
 }
 
-// Whether Cargo can load a package from this directory. Cargo stops when it
-// cannot, before it records results. Only a plain absence is passed over,
-// and the package changes the key once it appears. A link without a target,
-// a file or a directory without a manifest is never taken for an absence.
-fn present(dir: &Path) -> Result<bool, String> {
-    match kind(dir)? {
-        Kind::Absent => Ok(false),
-        Kind::Directory if has_manifest(dir)? => Ok(true),
-        Kind::Directory => Err(format!(
-            "missing manifest {}. {FRESH}",
-            dir.join("Cargo.toml").display()
-        )),
-        Kind::Other => Err(format!("uncertain member {}. {FRESH}", dir.display())),
+fn resolve(path: &Path) -> Result<PathBuf, String> {
+    path.canonicalize().map_err(|e| unreadable(path, &e))
+}
+
+// Answers of one planning pass. Members share most of their ancestors, and a
+// failure ends the pass, so only successes are kept. The keys are the exact
+// bytes: paths that differ in a trailing separator compare equal as `Path`,
+// but the file system can answer differently for them.
+#[derive(Default)]
+struct Probes {
+    kinds: HashMap<OsString, Kind>,
+    manifests: HashMap<OsString, bool>,
+    resolved: HashMap<OsString, PathBuf>,
+}
+
+fn once<T: Clone>(
+    known: &mut HashMap<OsString, T>,
+    path: &Path,
+    ask: fn(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    if let Some(answer) = known.get(path.as_os_str()) {
+        return Ok(answer.clone());
+    }
+    let answer = ask(path)?;
+    known.insert(path.as_os_str().to_owned(), answer.clone());
+    Ok(answer)
+}
+
+impl Probes {
+    fn kind(&mut self, path: &Path) -> Result<Kind, String> {
+        once(&mut self.kinds, path, kind)
+    }
+
+    fn has_manifest(&mut self, dir: &Path) -> Result<bool, String> {
+        once(&mut self.manifests, dir, has_manifest)
+    }
+
+    fn resolve(&mut self, path: &Path) -> Result<PathBuf, String> {
+        once(&mut self.resolved, path, resolve)
+    }
+
+    // Whether Cargo can load a package from this directory. Cargo stops when
+    // it cannot, before it records results. Only a plain absence is passed
+    // over, and the package changes the key once it appears. A link without a
+    // target, a file or a directory without a manifest is never taken for an
+    // absence.
+    fn present(&mut self, dir: &Path) -> Result<bool, String> {
+        match self.kind(dir)? {
+            Kind::Absent => Ok(false),
+            Kind::Directory if self.has_manifest(dir)? => Ok(true),
+            Kind::Directory => Err(format!(
+                "missing manifest {}. {FRESH}",
+                dir.join("Cargo.toml").display()
+            )),
+            Kind::Other => Err(format!("uncertain member {}. {FRESH}", dir.display())),
+        }
     }
 }
 
-fn resolve(path: &Path) -> Result<PathBuf, String> {
-    path.canonicalize().map_err(|e| unreadable(path, &e))
+// The set always holds every ancestor of its entries. The first known one
+// means that the rest is known as well.
+fn add_ancestors(parents: &mut BTreeSet<PathBuf>, path: &Path) {
+    for dir in path.ancestors() {
+        if parents.contains(dir) {
+            break;
+        }
+        parents.insert(dir.to_owned());
+    }
 }
 
 fn malformed(path: &Path) -> String {
@@ -124,7 +174,7 @@ fn spend(budget: &mut usize) -> Result<(), String> {
 // also discovers a README by presence alone. Hash complete manifests instead
 // of guessing the relevant fields, including inherited and disabled ones.
 // README contents are not part of the metadata, only which candidates exist.
-fn metadata_key(mut rows: Vec<(PathBuf, Vec<u8>)>) -> Result<[u8; 32], String> {
+fn metadata_key(rows: &mut [(&Path, &[u8])]) -> Result<[u8; 32], String> {
     rows.sort_unstable_by(|a, b| {
         a.0.as_os_str()
             .as_encoded_bytes()
@@ -135,7 +185,7 @@ fn metadata_key(mut rows: Vec<(PathBuf, Vec<u8>)>) -> Result<[u8; 32], String> {
     input(&mut hash, &(rows.len() as u64).to_le_bytes());
     for (dir, manifest) in rows {
         input(&mut hash, dir.as_os_str().as_encoded_bytes());
-        input(&mut hash, &manifest);
+        input(&mut hash, manifest);
         for name in ["README.md", "README.txt", "README"] {
             // Cargo follows links here, so a link's target could change the
             // result without changing this directory. Refuse to guess.
@@ -207,6 +257,7 @@ struct Expansion<'a> {
     // A pattern with a trailing separator only matches directories.
     strict: bool,
     budget: &'a mut usize,
+    probes: &'a mut Probes,
     dirs: Vec<PathBuf>,
     other: bool,
 }
@@ -251,7 +302,7 @@ impl Expansion<'_> {
         }
         if !wild(part) {
             let next = path.join(part);
-            let found = kind(&next)?;
+            let found = self.probes.kind(&next)?;
             if found != Kind::Absent {
                 self.accept(next, found == Kind::Directory, idx)?;
             }
@@ -321,7 +372,12 @@ impl Expansion<'_> {
 // The directories that one `members` entry names, in Cargo's order, and
 // whether Cargo fell back to the literal path because nothing matched. A
 // match that is not a directory prevents the fallback, so it is reported.
-fn expand(root: &Path, spec: &str, budget: &mut usize) -> Result<(Vec<PathBuf>, [u8; 2]), String> {
+fn expand(
+    root: &Path,
+    spec: &str,
+    budget: &mut usize,
+    probes: &mut Probes,
+) -> Result<(Vec<PathBuf>, [u8; 2]), String> {
     // The glob crate keeps a `.` component that Path::components drops.
     if spec.contains(['*', '?', '[']) && spec.split(std::path::is_separator).any(|part| part == ".")
     {
@@ -351,6 +407,7 @@ fn expand(root: &Path, spec: &str, budget: &mut usize) -> Result<(Vec<PathBuf>, 
         root,
         strict: spec.ends_with(std::path::is_separator),
         budget,
+        probes,
         dirs: Vec::new(),
         other: false,
     };
@@ -367,13 +424,13 @@ fn expand(root: &Path, spec: &str, budget: &mut usize) -> Result<(Vec<PathBuf>, 
 
 // Cargo 1.96.1, WorkspaceRootConfig::is_excluded. The listed strings are
 // compared as written. An explicitly listed member is never excluded.
-fn is_excluded(root: &Path, manifest: &Path, members: &[String], exclude: &[String]) -> bool {
-    let matches = |paths: &[String]| {
-        paths
-            .iter()
-            .any(|spec| manifest.starts_with(root.join(spec)))
-    };
+fn is_excluded(manifest: &Path, members: &[PathBuf], exclude: &[PathBuf]) -> bool {
+    let matches = |paths: &[PathBuf]| paths.iter().any(|path| manifest.starts_with(path));
     matches(exclude) && !matches(members)
+}
+
+fn prefixes(root: &Path, specs: &[String]) -> Vec<PathBuf> {
+    specs.iter().map(|spec| root.join(spec)).collect()
 }
 
 fn package(table: &toml::Table) -> Option<&toml::Value> {
@@ -401,12 +458,8 @@ fn specs(table: &toml::Table, key: &str) -> Vec<String> {
 // which Cargo normalizes lexically before it follows any link.
 fn claim(dir: &Path, table: &toml::Table, from: &Path) -> Result<Option<PathBuf>, String> {
     if table.contains_key("workspace") {
-        let excluded = is_excluded(
-            dir,
-            from,
-            &specs(table, "members"),
-            &specs(table, "exclude"),
-        );
+        let under = |key| prefixes(dir, &specs(table, key));
+        let excluded = is_excluded(from, &under("members"), &under("exclude"));
         return Ok((!excluded).then(|| dir.to_owned()));
     }
     let Some(link) = package_workspace(table) else {
@@ -500,8 +553,9 @@ struct Root {
     dir: PathBuf,
     // A package without a workspace is the only member that Cargo loads.
     alone: bool,
-    members: Vec<String>,
-    exclude: Vec<String>,
+    // The listed strings, joined once to the directory above.
+    members: Vec<PathBuf>,
+    exclude: Vec<PathBuf>,
     accepted: BTreeSet<PathBuf>,
     asked: BTreeSet<PathBuf>,
     order: Sha256,
@@ -514,6 +568,7 @@ struct Root {
 struct Graph<'a> {
     home: Option<&'a Path>,
     budget: usize,
+    probes: Probes,
     manifests: BTreeMap<PathBuf, Rc<Manifest>>,
     roots: Vec<Root>,
     starts: Vec<PathBuf>,
@@ -557,7 +612,7 @@ impl Graph<'_> {
                 break;
             }
             last = Some(dir);
-            if !has_manifest(dir)? {
+            if !self.probes.has_manifest(dir)? {
                 continue;
             }
             let found = self.load(&dir.join("Cargo.toml"))?;
@@ -573,7 +628,7 @@ impl Graph<'_> {
         if let Some(index) = self.roots.iter().position(known) {
             return Ok(index);
         }
-        if !has_manifest(dir)? {
+        if !self.probes.has_manifest(dir)? {
             return Err(POINTER.into());
         }
         let found = self.load(&dir.join("Cargo.toml"))?;
@@ -588,14 +643,16 @@ impl Graph<'_> {
             asked: BTreeSet::new(),
             order: Sha256::new(),
         };
+        let mut members = Vec::new();
         let mut defaults = None;
         if !alone {
             let valid = table.get("workspace").is_some_and(toml::Value::is_table);
             if !valid || package_workspace(table).is_some() {
                 return Err(POINTER.into());
             }
-            root.members = specs(table, "members");
-            root.exclude = specs(table, "exclude");
+            members = specs(table, "members");
+            root.members = prefixes(dir, &members);
+            root.exclude = prefixes(dir, &specs(table, "exclude"));
             let listed = table
                 .get("workspace")
                 .and_then(|w| w.get("default-members"));
@@ -603,14 +660,14 @@ impl Graph<'_> {
             // Cargo globs the joined path, so wildcard characters in the
             // root itself would match other directories.
             let plain = |text: &str| !text.contains(['*', '?', '[']);
-            let globbed = !root.members.is_empty() || defaults.is_some();
+            let globbed = !members.is_empty() || defaults.is_some();
             if globbed && !dir.to_str().is_some_and(plain) {
                 return Err(GLOB.into());
             }
         }
         replacements(dir, table, &mut self.outside);
-        for spec in &root.members {
-            let (dirs, state) = expand(dir, spec, &mut self.budget)?;
+        for spec in &members {
+            let (dirs, state) = expand(dir, spec, &mut self.budget, &mut self.probes)?;
             input(&mut root.order, spec.as_bytes());
             input(&mut root.order, &(dirs.len() as u64).to_le_bytes());
             for entry in dirs {
@@ -625,7 +682,7 @@ impl Graph<'_> {
             input(&mut root.order, b"blink-default-members-v1");
             input(&mut root.order, &(defaults.len() as u64).to_le_bytes());
             for spec in &defaults {
-                let (dirs, state) = expand(dir, spec, &mut self.budget)?;
+                let (dirs, state) = expand(dir, spec, &mut self.budget, &mut self.probes)?;
                 input(&mut root.order, spec.as_bytes());
                 input(&mut root.order, &(dirs.len() as u64).to_le_bytes());
                 for entry in dirs {
@@ -675,7 +732,7 @@ impl Graph<'_> {
         if dependency && !dir.starts_with(&base) {
             // Cargo loads an outside dependency to ask for its workspace. It
             // decides from the lexical path, whatever a link resolves to.
-            if !present(&dir)? {
+            if !self.probes.present(&dir)? {
                 return Ok(());
             }
             if self.find_root(&path)?.as_deref() != Some(base.as_path()) {
@@ -684,7 +741,7 @@ impl Graph<'_> {
             }
         }
         let root = &self.roots[index];
-        if is_excluded(&base, &path, &root.members, &root.exclude) {
+        if is_excluded(&path, &root.members, &root.exclude) {
             // Cargo never loads an excluded member. An excluded dependency
             // stays in the resolution as an ordinary local package.
             if dependency {
@@ -692,11 +749,11 @@ impl Graph<'_> {
             }
             return Ok(());
         }
-        if !present(&dir)? {
+        if !self.probes.present(&dir)? {
             return Ok(());
         }
         let manifest = self.load(&path)?;
-        let real = resolve(&dir)?;
+        let real = self.probes.resolve(&dir)?;
         self.roots[index].accepted.insert(dir.clone());
         if real != dir {
             self.members.insert(real.clone());
@@ -705,7 +762,7 @@ impl Graph<'_> {
         // member below it, and in the member's own directory otherwise.
         // Clippy's nested Cargo starts again from the resolved form of that.
         let (cwd, written) = if dir.starts_with(&base) {
-            (resolve(&base)?, &base)
+            (self.probes.resolve(&base)?, &base)
         } else {
             (real.clone(), &dir)
         };
@@ -733,7 +790,7 @@ impl Graph<'_> {
             return Ok(());
         }
         spend(&mut self.budget)?;
-        if !present(&dir)? {
+        if !self.probes.present(&dir)? {
             return Ok(());
         }
         let path = dir.join("Cargo.toml");
@@ -743,7 +800,7 @@ impl Graph<'_> {
         let mut owner = None;
         if inherits(&manifest.table) {
             if let Some(base) = self.find_root(&path)? {
-                if has_manifest(&base)? {
+                if self.probes.has_manifest(&base)? {
                     owner = Some((self.load(&base.join("Cargo.toml"))?, base));
                 }
             }
@@ -758,7 +815,8 @@ impl Graph<'_> {
         Ok(())
     }
 
-    fn finish(mut self, hash: &mut Sha256) -> Result<BTreeSet<PathBuf>, String> {
+    // Also returns the resolved directories found on the way.
+    fn finish(mut self, hash: &mut Sha256) -> Result<(BTreeSet<PathBuf>, Probes), String> {
         loop {
             if let Some((index, dir, dependency)) = self.work.pop() {
                 self.consider(index, dir, dependency)?;
@@ -801,9 +859,9 @@ impl Graph<'_> {
                 input(hash, dir.join("Cargo.toml").as_os_str().as_encoded_bytes());
                 input(hash, &data);
             }
-            rows.push((dir.clone(), manifest.raw.clone()));
+            rows.push((dir.as_path(), manifest.raw.as_slice()));
         }
-        input(hash, &metadata_key(rows)?);
+        input(hash, &metadata_key(&mut rows)?);
         // Dependency kinds of local packages outside the workspace are part
         // of the resolution, but nothing else about them is linted.
         input(hash, b"blink-external-deps-v1");
@@ -812,7 +870,7 @@ impl Graph<'_> {
             input(hash, path.as_os_str().as_encoded_bytes());
             input(hash, &manifest.raw);
         }
-        Ok(self.members)
+        Ok((self.members, self.probes))
     }
 }
 
@@ -821,14 +879,14 @@ fn policy_directory(
     parents: &mut BTreeSet<PathBuf>,
     path: &Path,
 ) -> Result<(), String> {
-    parents.extend(path.ancestors().map(Path::to_owned));
+    add_ancestors(parents, path);
     match path.canonicalize() {
         Ok(real) => {
             // Clippy can walk parents of the resolved directory. Include
             // the resolution itself to distinguish a newly valid path.
             input(hash, path.as_os_str().as_encoded_bytes());
             input(hash, real.as_os_str().as_encoded_bytes());
-            parents.extend(real.ancestors().map(Path::to_owned));
+            add_ancestors(parents, &real);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(unreadable(path, &e)),
@@ -861,7 +919,7 @@ pub(super) fn record(
     .into_iter()
     .flatten()
     {
-        parents.extend(start.ancestors().map(Path::to_owned));
+        add_ancestors(&mut parents, start);
     }
     let mut graph = Graph {
         home,
@@ -869,7 +927,7 @@ pub(super) fn record(
         ..Graph::default()
     };
     graph.starts.extend(invoked.map(Path::to_owned));
-    let members = graph.finish(hash)?;
+    let (members, mut probes) = graph.finish(hash)?;
     let mut search = |hash: &mut Sha256, extra: &Path| -> Result<(), String> {
         if !extra.is_absolute() {
             for member in &members {
@@ -910,11 +968,15 @@ pub(super) fn record(
         }
     }
     for member in members {
-        let real = member.canonicalize().map_err(|e| e.to_string())?;
+        // Discovery has already resolved every member that it accepted.
+        let real = match probes.resolved.remove(member.as_os_str()) {
+            Some(real) => real,
+            None => member.canonicalize().map_err(|e| e.to_string())?,
+        };
         input(hash, member.as_os_str().as_encoded_bytes());
         input(hash, real.as_os_str().as_encoded_bytes());
-        parents.extend(member.ancestors().map(Path::to_owned));
-        parents.extend(real.ancestors().map(Path::to_owned));
+        add_ancestors(&mut parents, &member);
+        add_ancestors(&mut parents, &real);
     }
     for dir in parents {
         for name in [".clippy.toml", "clippy.toml"] {
@@ -1090,8 +1152,10 @@ mod tests {
     fn metadata_rows_are_ordered_and_length_delimited() {
         let tmp = Scratch::new("rows");
         let (a, b, ab) = (tmp.dir("a"), tmp.dir("b"), tmp.dir("ab"));
-        let row = |dir: &Path, raw: &str| (dir.to_owned(), raw.as_bytes().to_vec());
-        let key = |rows| metadata_key(rows).unwrap();
+        fn row<'a>(dir: &'a Path, raw: &'a str) -> (&'a Path, &'a [u8]) {
+            (dir, raw.as_bytes())
+        }
+        let key = |mut rows: Vec<(&Path, &[u8])>| metadata_key(&mut rows).unwrap();
         let pair = key(vec![row(&a, "x"), row(&b, "y")]);
         assert_eq!(pair, key(vec![row(&b, "y"), row(&a, "x")]));
         assert_ne!(pair, key(vec![row(&a, "y"), row(&b, "x")]));
@@ -1109,7 +1173,7 @@ mod tests {
         // A privileged test runner can still search this directory.
         let enforced = fs::symlink_metadata(dir.join("README.md"))
             .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
-        let result = metadata_key(vec![(dir.clone(), Vec::new())]);
+        let result = metadata_key(&mut [(dir.as_path(), b"".as_slice())]);
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_dir(&dir).unwrap();
         assert_eq!(result.is_err(), enforced);
@@ -1137,10 +1201,12 @@ mod tests {
 
     #[test]
     fn an_explicit_member_overrides_an_exclusion() {
-        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let list = |items: &[&str]| {
+            let specs: Vec<_> = items.iter().map(|s| s.to_string()).collect();
+            prefixes(Path::new("/ws"), &specs)
+        };
         let excluded = |path: &str, members: &[&str], exclude: &[&str]| {
-            let path = Path::new(path);
-            is_excluded(Path::new("/ws"), path, &list(members), &list(exclude))
+            is_excluded(Path::new(path), &list(members), &list(exclude))
         };
         let sample = "/ws/sample/Cargo.toml";
         assert!(excluded(sample, &[], &["sample"]));
@@ -1157,6 +1223,39 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn probes_keep_exact_spellings_and_never_keep_a_failure() {
+        let tmp = Scratch::new("probes");
+        let file = tmp.0.join("file");
+        fs::write(&file, "").unwrap();
+        let mut probes = Probes::default();
+        // Equal as paths, but only one of them names an existing entry.
+        let slashed = tmp.0.join("file/");
+        assert_eq!(file, slashed);
+        assert!(probes.kind(&file).unwrap() == Kind::Other);
+        assert!(probes.kind(&slashed).unwrap() == kind(&slashed).unwrap());
+        let dir = tmp.0.join("later");
+        let missing = probes.resolve(&dir).unwrap_err();
+        assert_eq!(missing, resolve(&dir).unwrap_err());
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(probes.resolve(&dir).unwrap(), dir);
+        let uncertain = probes.present(&file).unwrap_err();
+        assert!(uncertain.starts_with("uncertain member"), "{uncertain}");
+        let bare = probes.present(&dir).unwrap_err();
+        assert!(bare.starts_with("missing manifest"), "{bare}");
+    }
+
+    #[test]
+    fn known_ancestors_end_the_walk_without_losing_one() {
+        let mut parents = BTreeSet::new();
+        let mut expected = BTreeSet::new();
+        for path in ["/a/b/c", "/a/b/d/e", "/a", "/x/../a/b", "/a/b/c/f"] {
+            add_ancestors(&mut parents, Path::new(path));
+            expected.extend(Path::new(path).ancestors().map(Path::to_owned));
+        }
+        assert_eq!(parents, expected);
+    }
+
     #[cfg(unix)]
     #[test]
     fn expansion_keeps_order_routes_and_the_literal_fallback() {
@@ -1169,7 +1268,9 @@ mod tests {
         fs::write(root.join("c"), "").unwrap();
         symlink("store", root.join("two")).unwrap();
         symlink("store", root.join("one")).unwrap();
-        let run = |spec: &str| expand(root, spec, &mut 1_000).unwrap();
+        let attempt =
+            |spec: &str, mut budget: usize| expand(root, spec, &mut budget, &mut Probes::default());
+        let run = |spec: &str| attempt(spec, 1_000).unwrap();
         let paths = |names: &[&str]| names.iter().map(|n| root.join(n)).collect::<Vec<_>>();
         // A file prevents the fallback without becoming a member.
         assert_eq!(
@@ -1207,15 +1308,15 @@ mod tests {
         for spec in [
             ".*/a", "lib[ab]", "a**", "**b/a", "***", "./*", "a/./*", "*/./leaf",
         ] {
-            assert_eq!(expand(root, spec, &mut 1_000), Err(GLOB.into()), "{spec}");
+            assert_eq!(attempt(spec, 1_000), Err(GLOB.into()), "{spec}");
         }
         // A literal path can still name the current directory.
         assert_eq!(run("./a"), (paths(&["a"]), [0, 0]));
-        assert_eq!(expand(root, "**", &mut 3), Err(BROAD.into()));
+        assert_eq!(attempt("**", 3), Err(BROAD.into()));
         // The glob crate would follow a link to an ancestor without end.
         symlink("..", root.join("nested/back")).unwrap();
         assert_eq!(run("*/leaf").0.len(), 4);
         let cycle = "recursive symlink cycle in workspace members. Use cargo clippy";
-        assert_eq!(expand(root, "**/leaf", &mut 1_000), Err(cycle.into()));
+        assert_eq!(attempt("**/leaf", 1_000), Err(cycle.into()));
     }
 }
