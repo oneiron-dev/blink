@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-blink"
-version = "0.5.0-alpha.17"
+version = "0.5.0-alpha.18"
 dependencies = [
  "jobserver",
  "serde",

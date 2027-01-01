@@ -226,6 +226,72 @@ def is_rmeta(rel):
     return rel.endswith(".rmeta") and Path(rel.rsplit("/", 1)[-1]).suffix == ".rmeta"
 
 
+def closed_workspace(listing):
+    """Whether a --no-deps listing already names every local package in Cargo.lock.
+
+    Cargo does not read the lockfile for --no-deps, so nothing here relies on
+    Cargo having checked it. Any doubt is False, and the caller then asks Cargo
+    for the complete graph. Version requirements are not compared: a later
+    Cargo command with --locked has to accept the same lockfile.
+    """
+    try:
+        import tomllib
+        root = Path(listing["workspace_root"])
+        lock = root / "Cargo.lock"
+        if not (listing["version"] == 1 and root.is_absolute()
+                and lock.resolve(strict=True) == lock and lock.is_file()):
+            return False
+        with lock.open("rb") as f:
+            locked = tomllib.load(f)
+        packages, members = listing["packages"], set(listing["workspace_members"])
+        ids = {p["id"] for p in packages}
+        if not (locked["version"] in (3, 4) and "root" not in locked
+                and not os.environ.get("CARGO_RESOLVER_LOCKFILE_PATH")
+                and members and ids == members
+                and len(packages) == len(ids) and all(p["source"] is None for p in packages)):
+            return False
+        # A local package outside the workspace, an active [patch] or [replace]
+        # with a path, an explicit path+ source, and equal local names all differ here.
+        all_rows = locked["package"]
+        if any("source" in p and not (isinstance(p["source"], str)
+                                      and p["source"].startswith(("registry+", "sparse+", "git+")))
+               for p in all_rows):
+            return False
+        rows = [p for p in all_rows if "source" not in p]
+        needs = {(p["name"], p["version"]): {d.split(" ", 1)[0] for d in p.get("dependencies", ())}
+                 for p in rows}
+        declared = {(p["name"], p["version"]): {d["name"] for d in p["dependencies"]} for p in packages}
+        if not (len(needs) == len(rows) and len(declared) == len(packages) and needs == declared):
+            return False
+        homes = {Path(p["manifest_path"]).parent.resolve(strict=True) for p in packages}
+        return all(Path(d["path"]).resolve(strict=True) in homes
+                   for p in packages for d in p["dependencies"] if d.get("path") is not None)
+    except (ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def overridden():
+    """Whether Cargo configuration may replace packages without a lockfile entry.
+
+    Blink refuses such a configuration before it starts this helper. A plain
+    text search is enough, because a false alarm only costs the full query.
+    """
+    here = Path.cwd()
+    home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    for folder in (home, *(p / ".cargo" for p in (here, *here.parents))):
+        for name in ("config", "config.toml"):
+            try:
+                raw = (folder / name).read_bytes()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                return True
+            # A quoted key may spell either word with escapes.
+            if b"paths" in raw or b"include" in raw or b"lockfile-path" in raw or b"\\" in raw:
+                return True
+    return bool(os.environ.get("CARGO_RESOLVER_LOCKFILE_PATH"))
+
+
 def local_packages(cargo, probe, env, manifest_args):
     """Return member names and extra local selectors, including patches and optional edges."""
     import tomllib
@@ -237,6 +303,20 @@ def local_packages(cargo, probe, env, manifest_args):
     def query(*args):
         return subprocess.run([cargo, *args], env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, check=True, timeout=120).stdout
+
+    # Without a local package outside the workspace there are no extras, and a
+    # listing of the manifests is enough. Cargo clean checks the lockfile with
+    # --locked before anything is published.
+    try:
+        listing = json.loads(query("metadata", "--format-version=1", "--no-deps", "--offline",
+                                   "--locked", *manifest_args))
+    except (subprocess.CalledProcessError, ValueError):
+        # The full query below decides, and reports any failure.
+        listing = None
+    if listing is not None and closed_workspace(listing) and not overridden():
+        require(listing["target_directory"] == listing["build_directory"] == str(probe),
+                "Cargo must resolve the dependency graph in the private copy")
+        return {p["name"] for p in listing["packages"]}, []
 
     # Avoid requiring downloads for unrelated platforms. Unselected local
     # packages are still in the lockfile, even if absent from this host graph.
@@ -255,8 +335,17 @@ def local_packages(cargo, probe, env, manifest_args):
     with lock.open("rb") as f:
         locked = tomllib.load(f)
     require(locked["version"] in (3, 4), "expected a version 3 or 4 Cargo.lock")
-    rows = locked["package"]
-    local = {(p["name"], p["version"]) for p in rows if "source" not in p}
+    rows = list(locked.get("package", ()))
+    if "root" in locked:
+        require(isinstance(locked["root"], dict), "expected a table for Cargo.lock root")
+        rows.append(locked["root"])
+    local = {
+        (p["name"], p["version"])
+        for p in rows
+        if "source" not in p
+        or not (isinstance(p["source"], str)
+                and p["source"].startswith(("registry+", "sparse+", "git+")))
+    }
     packages = metadata["packages"]
     members = set(metadata["workspace_members"])
     paths = {p["id"]: (p["name"], p["version"]) for p in packages if p["source"] is None}

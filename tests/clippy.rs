@@ -1466,6 +1466,47 @@ print("inventory", json.dumps(golden, sort_keys=True))
 if new:
     for workers in (1, 2, 3, 4):
         assert snap["inventory"](target, "debug", workers=workers)[0] == golden, workers
+    # Another task holds one thread of the grant. Its share is used only once
+    # it is done, the grant is never exceeded, and nobody waits for it.
+    import threading, time
+    from concurrent.futures import Future
+    read, lock = snap["read_checked"], threading.Lock()
+    for workers in (1, 2, 3):
+        for state in ("before", "during", "never"):
+            other, active, seen, most = Future(), 0, 0, [0, 0]
+
+            def counted(*args):
+                global active, seen
+                with lock:
+                    done = other.done()
+                    active, seen = active + 1, seen + 1
+                    most[done] = max(most[done], active)
+                    if state == "during" and seen == 20:
+                        other.set_result(None)
+                time.sleep(0.002)
+                try:
+                    return read(*args)
+                finally:
+                    with lock:
+                        active -= 1
+            if state == "before":
+                other.set_result(None)
+            snap["read_checked"] = counted
+            try:
+                assert snap["inventory"](target, "debug", None, workers, other)[0] == golden
+            finally:
+                snap["read_checked"] = read
+            assert seen == golden["files"] and most[0] <= workers and most[1] <= workers + 1
+            assert state == "never" or most[1] == workers + 1, (workers, state, most)
+    # A linked or replaced directory is refused.
+    (target/"debug/alias").symlink_to("deps")
+    try:
+        snap["catalog"](target)
+    except ValueError as error:
+        assert str(error) == "linked or special file", error
+    else:
+        raise AssertionError("followed a linked directory")
+    (target/"debug/alias").unlink()
 
 # A fixed Git checkout. Dates, names and contents give a fixed HEAD.
 os.umask(0o022)
@@ -1636,6 +1677,404 @@ print(snap["cli"](sys.argv[4:]))
                 "ok",
             ]
         );
+    }
+
+    // Compares the quick local listing of both helpers with Cargo's complete
+    // graph for many workspace shapes, and checks which query was used.
+    const GRAPH: &str = r##"import copy, hashlib, json, os, subprocess, sys
+from pathlib import Path
+
+snap, prime = {"__name__": "snap"}, {"__name__": "prime"}
+exec(compile(sys.argv[1], "snapshot.py", "exec"), snap)
+exec(compile(sys.argv[2], "prime.py", "exec"), prime)
+base, cargo = Path(sys.argv[3]).resolve(strict=True), sys.argv[4]
+Unsupported = snap["Unsupported"]
+calls, start = [], subprocess.run
+
+
+def traced(argv, *args, **kwargs):
+    if argv[0] == cargo and argv[1] == "metadata":
+        calls.append("quick" if "--no-deps" in argv else "full")
+    return start(argv, *args, **kwargs)
+
+
+subprocess.run = traced
+
+
+def package(name, rest="", version="1.0.0"):
+    return f"[package]\nname='{name}'\nversion='{version}'\nedition='2021'\n{rest}"
+
+
+def crate(path, name, rest="", version="1.0.0"):
+    (path/"src").mkdir(parents=True)
+    (path/"src/lib.rs").write_text("")
+    (path/"Cargo.toml").write_text(package(name, rest, version))
+
+
+def build(shape):
+    root = base/shape/"ws"
+    extra, tail, member = "", "", ""
+    if shape == "aside":
+        extra = "aside={path='aside'}\n"
+    elif shape == "platform":
+        tail = "[target.'cfg(windows)'.dependencies]\naside={path='aside'}\n"
+    elif shape == "optional":
+        extra = "aside={path='aside', optional=true}\n"
+    elif shape == "outside":
+        extra = "outside={path='../outside'}\n"
+        crate(base/shape/"outside", "outside")
+    elif shape == "indirect":
+        member = "[dev-dependencies]\noutside={path='../../outside'}\n"
+        crate(base/shape/"outside", "outside")
+    elif shape == "patch":
+        extra = "aside='1'\n"
+        tail = "[patch.crates-io]\naside={path='aside'}\n"
+    elif shape == "patch-outside":
+        extra = "outside='1'\n"
+        tail = "[patch.crates-io]\noutside={path='../outside'}\n"
+        crate(base/shape/"outside", "outside")
+    crate(root, "top", "[dependencies]\nrenamed={path='member', package='member'}\n" + extra
+          + "[target.'cfg(windows)'.dev-dependencies]\nother={path='other'}\n" * (shape != "platform")
+          + tail + "[workspace]\nmembers=['member', 'other']\nexclude=['aside']\n")
+    crate(root/"member", "member", member)
+    (root/"member/build.rs").write_text("fn main() {}\n")
+    crate(root/"other", "other", "[dependencies]\nmember={path='../member', optional=true}\n", "0.2.0")
+    crate(root/"aside", "aside")
+    os.chdir(root)
+    start([cargo, "generate-lockfile", "--offline"], check=True, capture_output=True)
+    return root
+
+
+def attempt(task, *args):
+    del calls[:]
+    try:
+        value = task(*args)
+    except (ValueError, Unsupported, subprocess.CalledProcessError) as error:
+        value = type(error).__name__, str(error) if type(error) in (ValueError, Unsupported) else ""
+    return value, list(calls)
+
+
+def snapshot_graph(root):
+    return snap["workspace"](snap["local_graph"](cargo), root, True)
+
+
+def primer_graph(root):
+    probe = base/"probe"
+    env = dict(os.environ, CARGO_TARGET_DIR=str(probe), CARGO_BUILD_TARGET_DIR=str(probe),
+               CARGO_BUILD_BUILD_DIR=str(probe))
+    return prime["local_packages"](cargo, probe, env, ["--manifest-path", str(root/"Cargo.toml")])
+
+
+def compare(root, route):
+    """Each helper returns exactly what the complete graph alone gives it."""
+    found = []
+    for helper, task in ((snap, snapshot_graph), (prime, primer_graph)):
+        quick, used = attempt(task, root)
+        assert used == route, (root, task.__name__, used, quick)
+        closed = helper["closed_workspace"]
+        helper["closed_workspace"] = lambda _: False
+        full, used = attempt(task, root)
+        helper["closed_workspace"] = closed
+        assert used == ["quick", "full"] and quick == full, (root, task.__name__, quick, full)
+        found.append(quick)
+    return found
+
+
+QUICK, BOTH = ["quick"], ["quick", "full"]
+root = build("plain")
+(packages, scripts), primer = compare(root, QUICK)
+assert packages == {root, root/"member", root/"other"} and scripts == {root/"member/build.rs"}
+assert primer == ({"top", "member", "other"}, [])
+for shape in ("aside", "platform", "optional", "patch"):
+    root = build(shape)
+    (packages, scripts), primer = compare(root, BOTH)
+    assert primer == ({"top", "member", "other"}, ["aside"]), (shape, primer)
+    assert (root/"aside" in packages) == (shape in ("aside", "patch")), (shape, packages)
+for shape in ("outside", "indirect", "patch-outside"):
+    found, primer = compare(build(shape), BOTH)
+    assert found == ("Unsupported", "external source tree"), (shape, found)
+    assert primer == ({"top", "member", "other"}, ["outside"]), (shape, primer)
+
+# Cargo also accepts [root] and explicit path+file://... source encodings in Cargo.lock.
+patch_root = base/"patch-outside/ws"
+os.chdir(patch_root)
+patch_lock = patch_root/"Cargo.lock"
+patch_good = patch_lock.read_text()
+outside_row = '[[package]]\nname = "outside"\nversion = "1.0.0"\n'
+assert outside_row in patch_good
+outside_uri = (base/"patch-outside/outside").resolve().as_uri()
+for variant, text in (
+    ("root-table", patch_good.replace(outside_row, '[root]\nname = "outside"\nversion = "1.0.0"\n', 1)),
+    ("path-source", patch_good.replace(outside_row, outside_row + f'source = "path+{outside_uri}"\n', 1)),
+):
+    patch_lock.write_text(text)
+    found, primer = compare(patch_root, BOTH)
+    assert found == ("Unsupported", "external source tree"), (variant, found)
+    assert primer == ({"top", "member", "other"}, ["outside"]), (variant, primer)
+patch_lock.write_text(patch_good)
+
+# A lockfile that does not fit is rejected by the complete query, as before.
+root = base/"plain/ws"
+os.chdir(root)
+lock = root/"Cargo.lock"
+good = lock.read_text()
+row = '[[package]]\nname = "other"\nversion = "0.2.0"\n'
+assert row in good
+for text in ("version = 4\n", "", "][", good.replace('"0.2.0"', '"0.2.1"'), good.replace("version = 4", "version = 99"),
+             good + "\n" + row, good.replace(' "other",\n', "")):
+    assert text != good
+    lock.write_text(text)
+    found, primer = compare(root, BOTH)
+    assert found[0] == "Unsupported" and primer[0] == "CalledProcessError", (text, found, primer)
+lock.unlink()
+found, primer = compare(root, BOTH)
+assert found[0] == "Unsupported" and primer[0] == "CalledProcessError"
+lock.write_text(good)
+manifest = (root/"Cargo.toml").read_text()
+for added in ("stable='1'\n", "aside={path='aside'}\n"):
+    (root/"Cargo.toml").write_text(manifest.replace("[dependencies]\n", "[dependencies]\n" + added, 1))
+    found, primer = compare(root, BOTH)
+    assert found[0] == "Unsupported" and primer[0] == "CalledProcessError", added
+(root/"Cargo.toml").write_text(manifest)
+# A linked lockfile needs the complete query.
+lock.rename(root/"kept.lock")
+lock.symlink_to("kept.lock")
+assert attempt(snapshot_graph, root)[1] == BOTH
+found, used = attempt(primer_graph, root)
+assert used == BOTH and found == ("ValueError", "expected a regular workspace Cargo.lock")
+lock.unlink()
+(root/"kept.lock").rename(lock)
+# Configuration can replace a package without any trace in the lockfile.
+(root/".cargo").mkdir()
+for text, route in (("[build]\njobs=2\n", QUICK), ("paths=[]\n", BOTH), ('"p\\u0061ths"=[]\n', BOTH)):
+    (root/".cargo/config.toml").write_text(text)
+    found, used = attempt(primer_graph, root)
+    assert found == ({"top", "member", "other"}, []) and used == route, (text, used, found)
+(root/".cargo/config.toml").unlink()
+(root/".cargo").rmdir()
+
+# Every single condition of the quick listing matters.
+listing = json.loads(start([cargo, "metadata", "--format-version=1", "--no-deps", "--locked", "--offline"],
+                           check=True, capture_output=True).stdout)
+
+
+def member(name, data):
+    return next(p for p in data["packages"] if p["name"] == name)
+
+
+def duplicate(data):
+    data["packages"].append(data["packages"][0])
+
+
+def same_name(data):
+    twin = copy.deepcopy(data["packages"][0])
+    twin["id"] += "-twin"
+    data["packages"].append(twin)
+    data["workspace_members"].append(twin["id"])
+
+
+changes = [
+    lambda d: d.update(version=2), lambda d: d.pop("version"), lambda d: d.pop("packages"),
+    lambda d: d.update(workspace_members=[]), lambda d: d["workspace_members"].pop(),
+    lambda d: d["workspace_members"].append("unknown"), lambda d: d["packages"].pop(), duplicate, same_name,
+    lambda d: d.update(workspace_root=str(base)), lambda d: d.update(workspace_root="."),
+    lambda d: d.update(workspace_root=None),
+    lambda d: member("member", d).update(source="registry+x"), lambda d: member("member", d).pop("source"),
+    lambda d: member("member", d).update(version="1.0.1"), lambda d: member("member", d).update(name="else"),
+    lambda d: member("top", d)["dependencies"].pop(),
+    lambda d: member("top", d)["dependencies"][0].update(path=str(root/"aside")),
+    lambda d: member("top", d)["dependencies"][0].update(path=str(root/"absent")),
+    lambda d: member("top", d)["dependencies"][0].update(path=str(root/"member/src")),
+]
+for helper in (snap, prime):
+    closed = helper["closed_workspace"]
+    assert closed(listing) is True
+    for i, change in enumerate(changes):
+        data = copy.deepcopy(listing)
+        change(data)
+        assert data != listing and closed(data) is False, i
+
+# The receipt key and the reusable facts are the same on either route.
+tool, target = base/"tool", base/"store/blink-clippy/v2-x"
+tool.write_bytes(b"tool")
+git = ["git", "-c", "user.name=Blink", "-c", "user.email=blink@example.invalid", "-c", "commit.gpgsign=false",
+       "-c", "core.hooksPath=/dev/null"]
+for shape, route in (("plain", QUICK), ("aside", BOTH)):
+    root = base/shape/"ws"
+    os.chdir(root)
+    for step in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "fixed"]):
+        start([*git, *step], check=True, capture_output=True)
+    args = ["clippy", "--target-dir", str(target), "--no-deps", "--locked", "--offline"]
+    closed, results = snap["closed_workspace"], []
+    for check, expected in ((closed, route), (lambda _: False, BOTH)):
+        snap["closed_workspace"] = check
+        for workers in (1, 2, 3, 4):
+            found, used = attempt(lambda: snap["identity"](str(tool), cargo, target, args, None, workers))
+            assert used == expected, (shape, workers, used, found)
+            results.append(found)
+            again, used = attempt(lambda: snap["identity"](str(tool), cargo, target, args, None, workers, found[1]))
+            assert used == [] and again[0] == found[0]
+    snap["closed_workspace"] = closed
+    assert all(r == results[0] for r in results), shape
+for shape in ("outside", "patch-outside"):
+    os.chdir(base/shape/"ws")
+    for step in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "fixed"]):
+        start([*git, *step], check=True, capture_output=True)
+    for workers in (1, 2, 3, 4):
+        found, used = attempt(lambda: snap["identity"](str(tool), cargo, target, args, None, workers))
+        assert found == ("Unsupported", "external source tree") and used == BOTH, (shape, workers, found)
+print("ok")
+"##;
+
+    #[test]
+    fn quick_listing_agrees_with_the_complete_graph() {
+        // Both helpers run alone, so each one carries the same check.
+        let rule = |text: &'static str| {
+            let start = text.find("def closed_workspace(").unwrap();
+            &text[start..start + text[start..].find("\n\n\n").unwrap()]
+        };
+        let primer = include_str!("../src/lint/prime.py");
+        assert_eq!(rule(HELPER), rule(primer));
+        let Some(bed) = Bed::new("quick-listing") else {
+            return;
+        };
+        let scratch = bed.out.0.join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let mut cmd = Command::new("python3");
+        let run = bed
+            .env(&mut cmd)
+            .args(["-I", "-B", "-c", GRAPH, HELPER, primer])
+            .arg(&scratch)
+            .arg(env!("CARGO"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{stderr}");
+        assert_eq!(run.stdout, b"ok\n");
+    }
+
+    // A version requirement is outside the quick listing. Cargo refuses it
+    // before a receipt or a primed selection can exist.
+    #[test]
+    fn stale_requirement_never_yields_a_receipt_or_a_selection() {
+        let Some(bed) = Bed::new("stale-requirement") else {
+            return;
+        };
+        // 1. --record-lint (no external registry config allowed by snapshot policy).
+        fs::create_dir_all(bed.p.0.join("member/src")).unwrap();
+        bed.p.write("member/src/lib.rs", "");
+        bed.p.write(
+            "member/Cargo.toml",
+            "[package]\nname='member'\nversion='1.0.0'\nedition='2021'\n",
+        );
+        let plain_manifest = |req: &str| {
+            format!(
+                "[package]\nname='lint_demo'\nversion='1.0.0'\nedition='2021'\n\
+                 [dependencies]\nmember={{path='member',version='{req}'}}\n\
+                 [workspace]\nmembers=['member']\n"
+            )
+        };
+        bed.p.write("Cargo.toml", &plain_manifest("1"));
+        let mut lock_cmd = Command::new(env!("CARGO"));
+        bed.env(&mut lock_cmd);
+        Project::checked(lock_cmd.args(["generate-lockfile", "--offline"]), 0);
+        bed.p.write("Cargo.toml", &plain_manifest("2"));
+        bed.git(&["add", "-A"]);
+        bed.git(&["commit", "-q", "-m", "stale"]);
+        {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_cargo-blink"));
+            bed.env(&mut cmd)
+                .args(["blink", "clippy", "--target-dir"])
+                .arg(bed.slot())
+                .arg("--record-lint")
+                .args(E2E);
+            let run = cmd.output().unwrap();
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(!run.status.success(), "--record-lint {stderr}");
+            assert!(!stderr.contains("private receipt"), "{stderr}");
+            assert!(
+                stderr.contains("Cargo.lock") || stderr.contains("failed to select a version"),
+                "--record-lint expected lock/version error: {stderr}"
+            );
+            let parent = bed.slot().join("blink-clippy");
+            if parent.exists() {
+                for path in walk(&parent) {
+                    assert!(path.extension().is_none_or(|e| e != "blink"), "{path:?}");
+                }
+                bed.clear();
+            }
+        }
+        // 2. --prime-from-check with a reusable registry dependency so failure
+        // proves lock/version refusal rather than absence of reusable metadata.
+        let vendor = bed.out.0.join("vendor/stable");
+        fs::create_dir_all(vendor.join("src")).unwrap();
+        fs::write(
+            vendor.join("Cargo.toml"),
+            "[package]\nname='stable'\nversion='1.0.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        fs::write(vendor.join("src/lib.rs"), "pub fn s() -> u8 { 1 }\n").unwrap();
+        fs::write(
+            vendor.join(".cargo-checksum.json"),
+            format!("{{\"files\":{{}},\"package\":\"{:064}\"}}", 0),
+        )
+        .unwrap();
+        fs::write(
+            bed.out.0.join("home/config.toml"),
+            format!(
+                "[source.crates-io]\nreplace-with='local'\n[source.local]\ndirectory='{}'\n",
+                bed.out.0.join("vendor").display()
+            ),
+        )
+        .unwrap();
+        bed.p
+            .write("member/src/lib.rs", "pub fn m() -> u8 { stable::s() }\n");
+        bed.p.write(
+            "member/Cargo.toml",
+            "[package]\nname='member'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nstable='1'\n",
+        );
+        let manifest = |req: &str| {
+            format!(
+                "[package]\nname='lint_demo'\nversion='1.0.0'\nedition='2021'\n\
+                 [dependencies]\nmember={{path='member',version='{req}'}}\nstable='1'\n\
+                 [workspace]\nmembers=['member']\n"
+            )
+        };
+        bed.p.write("Cargo.toml", &manifest("1"));
+        fs::remove_file(bed.p.0.join("Cargo.lock")).unwrap();
+        let check = bed.out.0.join("check");
+        for args in [
+            vec!["generate-lockfile", "--offline"],
+            vec!["check", "--workspace", "--all-targets", "--locked"],
+        ] {
+            let mut cmd = Command::new(env!("CARGO"));
+            bed.env(&mut cmd).env("CARGO_TARGET_DIR", &check);
+            Project::checked(cmd.args(args), 0);
+        }
+        bed.p.write("Cargo.toml", &manifest("2"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cargo-blink"));
+        bed.env(&mut cmd)
+            .args(["blink", "clippy", "--target-dir"])
+            .arg(bed.slot())
+            .arg("--prime-from-check")
+            .arg(&check)
+            .args(E2E);
+        let run = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success(), "--prime-from-check {stderr}");
+        assert!(
+            !stderr.contains("Cargo left no reusable metadata"),
+            "--prime-from-check failed for wrong reason: {stderr}"
+        );
+        assert!(
+            stderr.contains("Cargo.lock") || stderr.contains("failed to select a version"),
+            "--prime-from-check expected lock/version error: {stderr}"
+        );
+        let parent = bed.slot().join("blink-clippy");
+        if parent.exists() {
+            assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+            bed.clear();
+        }
     }
 
     fn diagnostics(stdout: &[u8]) -> Vec<String> {

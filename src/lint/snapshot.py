@@ -75,14 +75,13 @@ def read_checked(path, s, parent=None):
             require(len(first) == s.st_size, "short read")
             raw = hashlib.sha256(first).digest()
         else:
-            with os.fdopen(fd, "rb", closefd=False) as f:
-                h = hashlib.sha256()
-                total = 0
-                for part in iter(lambda: f.read(1024 * 1024), b""):
-                    h.update(part)
-                    total += len(part)
-                require(total == s.st_size, "short read")
-                raw = h.digest()
+            h = hashlib.sha256()
+            total = 0
+            while part := os.read(fd, 1024 * 1024):
+                h.update(part)
+                total += len(part)
+            require(total == s.st_size, "short read")
+            raw = h.digest()
         require(facts(os.fstat(fd)) == expected == facts(os.lstat(path, dir_fd=parent)), "file changed")
     finally:
         os.close(fd)
@@ -93,25 +92,31 @@ def catalog(root, edited_at=None):
     """Visit in the same order as sorted(Path) on Linux, including odd names."""
     check_dir(root)
     dirs, records = {}, []
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
-    def visit(folder, parent):
-        s = os.lstat(folder)
+    def visit(folder, parent, s):
         require(stat.S_ISDIR(s.st_mode), "non-directory or linked directory")
         check_age(s, edited_at)
         dirs[folder] = facts(s)
-        with os.scandir(folder) as it:
-            entries = sorted(it, key=lambda e: e.name)
-        for entry in entries:
-            relative = parent + entry.name
-            # One lstat of entry.path, exactly like os.lstat, never a cached d_type.
-            info = entry.stat(follow_symlinks=False)
+        fd = os.open(folder, flags)
+        try:
+            require(facts(os.fstat(fd)) == dirs[folder], "directory changed")
+            with os.scandir(fd) as it:
+                names = sorted(entry.name for entry in it)
+            # One lstat per entry, never a cached d_type. The descriptor is
+            # closed before going deeper.
+            entries = [(name, os.lstat(name, dir_fd=fd)) for name in names]
+        finally:
+            os.close(fd)
+        for name, info in entries:
+            path, relative = os.path.join(folder, name), parent + name
             if stat.S_ISDIR(info.st_mode):
-                visit(entry.path, relative + "/")
+                visit(path, relative + "/", info)
             else:
                 require(stat.S_ISREG(info.st_mode), "linked or special file")
                 check_age(info, edited_at)
-                records.append((entry.path, os.fsencode(relative), info))
-    visit(str(root), "")
+                records.append((path, os.fsencode(relative), info))
+    visit(str(root), "", os.lstat(root))
     return dirs, records
 
 
@@ -122,9 +127,15 @@ def verify_dirs(root, dirs):
     check_dir(root)
 
 
-def inventory(root, profile, edited_at=None, workers=1):
-    """Hash every byte. The serial receipt and inode checks stay unchanged."""
+def inventory(root, profile, edited_at=None, workers=1, other=None):
+    """Hash every byte. The serial receipt and inode checks stay unchanged.
+
+    Another task may hold one more thread of the worker grant. Once it is done,
+    one more helper starts here. Nothing in this function ever waits for it.
+    """
     require(type(workers) is int and 1 <= workers <= 4, "unexpected worker count")
+    lent = int(other is not None)
+    require(workers + lent <= 4, "unexpected worker count")
     dirs, records = catalog(root, edited_at)
     h = hashlib.sha256()
     ids = set()
@@ -141,7 +152,7 @@ def inventory(root, profile, edited_at=None, workers=1):
         feed(h, raw)
         size += s.st_size
 
-    if workers > 1 and len(records) > 1:
+    if workers + lent > 1 and len(records) > 1:
         # Every output goes through one queue, the largest first, and the
         # caller drains it too within the total worker grant. The digest is
         # still fed serially in catalog order below.
@@ -149,9 +160,13 @@ def inventory(root, profile, edited_at=None, workers=1):
         for path, _, info in sorted(records, key=lambda r: -r[2].st_size):
             pending.put((path, info))
 
-        def drain():
+        def drain(other=None):
             found = {}
             while True:
+                if other is not None and other.done():
+                    # Only the caller gets here, so no helper waits on another.
+                    tasks.append(pool.submit(drain))
+                    other = None
                 try:
                     path, info = pending.get_nowait()
                 except Empty:
@@ -159,9 +174,9 @@ def inventory(root, profile, edited_at=None, workers=1):
                 found[path] = read_checked(path, info)
 
         n = min(workers - 1, len(records) - 1)
-        with ThreadPoolExecutor(max_workers=n) as pool:
+        with ThreadPoolExecutor(max_workers=n + lent) as pool:
             tasks = [pool.submit(drain) for _ in range(n)]
-            content = drain()
+            content = drain(other)
             for task in tasks:
                 content.update(task.result())
         for item in records:
@@ -177,8 +192,10 @@ def inventory(root, profile, edited_at=None, workers=1):
 
 def run(*argv, data=None):
     with tempfile.TemporaryDirectory(prefix="blink-probe-") as folder:
+        # The folder is new each time, so a compiler cache would never be read.
         env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", CARGO_TARGET_DIR=folder,
-                   CARGO_BUILD_TARGET_DIR=folder, CARGO_BUILD_BUILD_DIR=folder)
+                   CARGO_BUILD_TARGET_DIR=folder, CARGO_BUILD_BUILD_DIR=folder,
+                   CARGO_CACHE_RUSTC_INFO="0")
         try:
             if data is None:
                 return subprocess.run(argv, check=True, stdin=subprocess.DEVNULL, capture_output=True,
@@ -476,16 +493,71 @@ def checkout(root, edits=None, workers=1, pool=None, git=None, blobs=None):
     return h.hexdigest()
 
 
-def toolchain(cargo, fetch):
-    # The metadata query neither builds nor targets a shared workspace. It
-    # starts as soon as the host is known.
-    version = run("rustc", "-vV")
-    host = next(s[6:].decode() for s in version.splitlines() if s.startswith(b"host: "))
-    data = None
-    if fetch:
-        data = run(cargo, "metadata", "--format-version=1", "--filter-platform", host,
-                   "--locked", "--offline")
-    return version, host, data
+def compiler_host(version):
+    return next(s[6:].decode() for s in version.splitlines() if s.startswith(b"host: "))
+
+
+def closed_workspace(listing):
+    """Whether a --no-deps listing already names every local package in Cargo.lock.
+
+    Cargo does not read the lockfile for --no-deps, so nothing here relies on
+    Cargo having checked it. Any doubt is False, and the caller then asks Cargo
+    for the complete graph. Version requirements are not compared: a later
+    Cargo command with --locked has to accept the same lockfile.
+    """
+    try:
+        import tomllib
+        root = Path(listing["workspace_root"])
+        lock = root / "Cargo.lock"
+        if not (listing["version"] == 1 and root.is_absolute()
+                and lock.resolve(strict=True) == lock and lock.is_file()):
+            return False
+        with lock.open("rb") as f:
+            locked = tomllib.load(f)
+        packages, members = listing["packages"], set(listing["workspace_members"])
+        ids = {p["id"] for p in packages}
+        if not (locked["version"] in (3, 4) and "root" not in locked
+                and not os.environ.get("CARGO_RESOLVER_LOCKFILE_PATH")
+                and members and ids == members
+                and len(packages) == len(ids) and all(p["source"] is None for p in packages)):
+            return False
+        # A local package outside the workspace, an active [patch] or [replace]
+        # with a path, an explicit path+ source, and equal local names all differ here.
+        all_rows = locked["package"]
+        if any("source" in p and not (isinstance(p["source"], str)
+                                      and p["source"].startswith(("registry+", "sparse+", "git+")))
+               for p in all_rows):
+            return False
+        rows = [p for p in all_rows if "source" not in p]
+        needs = {(p["name"], p["version"]): {d.split(" ", 1)[0] for d in p.get("dependencies", ())}
+                 for p in rows}
+        declared = {(p["name"], p["version"]): {d["name"] for d in p["dependencies"]} for p in packages}
+        if not (len(needs) == len(rows) and len(declared) == len(packages) and needs == declared):
+            return False
+        homes = {Path(p["manifest_path"]).parent.resolve(strict=True) for p in packages}
+        return all(Path(d["path"]).resolve(strict=True) in homes
+                   for p in packages for d in p["dependencies"] if d.get("path") is not None)
+    except (ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def local_graph(cargo):
+    """List every local package, without the dependency graph when that is enough.
+
+    The queries neither build nor target a shared workspace. The listing needs
+    no compiler facts. This runs as one task and never waits for another one,
+    so the full query reads the host itself.
+    """
+    try:
+        listing = json.loads(run(cargo, "metadata", "--format-version=1", "--no-deps",
+                                 "--locked", "--offline"))
+    except (Unsupported, ValueError):
+        # The full query below decides, and reports any failure.
+        listing = None
+    if listing is not None and closed_workspace(listing):
+        return listing
+    return json.loads(run(cargo, "metadata", "--format-version=1", "--filter-platform",
+                          compiler_host(run("rustc", "-vV")), "--locked", "--offline"))
 
 
 def workspace(data, root, delta):
@@ -552,14 +624,19 @@ def identity(tool, cargo, target, args, edits=None, workers=1, prior_meta=None):
     try:
         # Independent read-only probes, most expensive first. Only the first
         # pass of a restore queries metadata before the tree is known.
-        chain = launch(pool, toolchain, cargo, prior_meta is None and not custom)
+        graph = None
+        if prior_meta is None and not custom:
+            graph = launch(pool, local_graph, cargo)
+        compiler = launch(pool, run, "rustc", "-vV")
         git = git_probes(pool, delta)
         cargo_version = launch(pool, run, cargo, "--version", "--verbose")
         clippy_version = launch(pool, run, cargo, "clippy", "--version")
         tool_stamp = launch(pool, stamp, Path(tool))
         blobs = {}
         tree = checkout(root, edits, workers, pool, git, blobs)
-        version, host, data = chain()
+        version = compiler()
+        host = compiler_host(version)
+        data = None if graph is None else graph()
         eligible(not custom, "custom feature selections require operator review")
 
         def facts_key(versions, tool_hex):
@@ -583,9 +660,8 @@ def identity(tool, cargo, target, args, edits=None, workers=1, prior_meta=None):
             packages, scripts = reuse
         else:
             if data is None:
-                data = run(cargo, "metadata", "--format-version=1", "--filter-platform", host,
-                           "--locked", "--offline")
-            packages, scripts = workspace(json.loads(data), root, delta)
+                data = local_graph(cargo)
+            packages, scripts = workspace(data, root, delta)
         for path in edits or ():
             owner = next((d for d in path.parents if (d/"Cargo.toml").is_file()), None)
             eligible(owner in packages and path.relative_to(owner).parts[0] in ("src", "tests")
@@ -795,11 +871,12 @@ def restore(pin, tool, cargo, target, args, profile, delta=False, workers=1):
         after = {} if delta else None
         if workers > 1:
             # The second pass needs one thread and the copy check keeps the
-            # rest of the grant. Both finish before any gate is evaluated,
+            # rest of the grant, then also uses that thread's share once the
+            # second pass is done. Both finish before any gate is evaluated,
             # and the gates run in the serial order.
             with ThreadPoolExecutor(max_workers=1) as side:
                 second = side.submit(identity, tool, cargo, target, args, after, 1, meta)
-                stamp_copy, private = inventory(clone, profile, edited_at, workers - 1)
+                stamp_copy, private = inventory(clone, profile, edited_at, workers - 1, second)
                 eligible(stamp_copy == r["target"], "copy content changed")
                 require(private.isdisjoint(original), "linked files in copy")
                 now = second.result()[0]
