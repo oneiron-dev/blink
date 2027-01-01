@@ -15,9 +15,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 
 FORMAT = "blink-lint-linux-1"
 KEY = re.compile(r"v2-[0-9a-f]{64}")
+# Linux FICLONE: share the extents of a whole file on Btrfs and XFS.
+FICLONE = 0x40049409
 
 
 def require(ok, reason):
@@ -54,18 +57,6 @@ def check_dir(path):
 def check_age(info, edited_at):
     eligible(edited_at is None or info.st_mtime_ns < edited_at,
              "edited Rust sources must be newer than every copied output")
-
-
-def file_list(path, edited_at=None):
-    def fail(e):
-        raise e
-    for root, dirs, names in os.walk(path, onerror=fail):
-        if edited_at is not None:
-            check_age(Path(root).lstat(), edited_at)
-        for name in dirs:
-            require(stat.S_ISDIR((Path(root)/name).lstat().st_mode), "linked directory")
-        for name in names:
-            yield Path(root)/name
 
 
 def facts(s):
@@ -112,7 +103,8 @@ def catalog(root, edited_at=None):
             entries = sorted(it, key=lambda e: e.name)
         for entry in entries:
             relative = parent + entry.name
-            info = os.lstat(entry.path)
+            # One lstat of entry.path, exactly like os.lstat, never a cached d_type.
+            info = entry.stat(follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
                 visit(entry.path, relative + "/")
             else:
@@ -144,18 +136,17 @@ def inventory(root, profile, edited_at=None, workers=1):
         require(facts(os.lstat(path)) == facts(s), "change during aggregate")
         ids.add((s.st_dev, s.st_ino))
         feed(h, rel)
-        feed(h, encode([s.st_mode, s.st_size, s.st_mtime_ns]))
+        # Byte for byte encode([mode, size, mtime_ns]) for these integers.
+        feed(h, f"[{s.st_mode},{s.st_size},{s.st_mtime_ns}]".encode())
         feed(h, raw)
         size += s.st_size
 
-    threshold = 256 * 1024
-    large = sorted((r for r in records if r[2].st_size >= threshold),
-                   key=lambda r: -r[2].st_size) if workers > 1 else []
-    if large:
-        # Dispatch the largest outputs first. The caller processes small files
-        # and then helps drain the same queue within the total worker grant.
+    if workers > 1 and len(records) > 1:
+        # Every output goes through one queue, the largest first, and the
+        # caller drains it too within the total worker grant. The digest is
+        # still fed serially in catalog order below.
         pending = SimpleQueue()
-        for path, _, info in large:
+        for path, _, info in sorted(records, key=lambda r: -r[2].st_size):
             pending.put((path, info))
 
         def drain():
@@ -167,11 +158,10 @@ def inventory(root, profile, edited_at=None, workers=1):
                     return found
                 found[path] = read_checked(path, info)
 
-        n = min(workers - 1, len(large))
+        n = min(workers - 1, len(records) - 1)
         with ThreadPoolExecutor(max_workers=n) as pool:
             tasks = [pool.submit(drain) for _ in range(n)]
-            content = {path: read_checked(path, s) for path, _, s in records if s.st_size < threshold}
-            content.update(drain())
+            content = drain()
             for task in tasks:
                 content.update(task.result())
         for item in records:
@@ -185,12 +175,15 @@ def inventory(root, profile, edited_at=None, workers=1):
     return dict(files=len(records), bytes=size, digest=h.hexdigest()), ids
 
 
-def run(*argv):
+def run(*argv, data=None):
     with tempfile.TemporaryDirectory(prefix="blink-probe-") as folder:
         env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", CARGO_TARGET_DIR=folder,
                    CARGO_BUILD_TARGET_DIR=folder, CARGO_BUILD_BUILD_DIR=folder)
         try:
-            return subprocess.run(argv, check=True, stdin=subprocess.DEVNULL, capture_output=True,
+            if data is None:
+                return subprocess.run(argv, check=True, stdin=subprocess.DEVNULL, capture_output=True,
+                                      env=env, timeout=120).stdout
+            return subprocess.run(argv, check=True, input=data, capture_output=True,
                                   env=env, timeout=120).stdout
         except (FileNotFoundError, subprocess.SubprocessError) as e:
             raise Unsupported("cannot confirm the complete offline workspace and tools") from e
@@ -205,85 +198,316 @@ def eligible(ok, message):
         raise Unsupported(message)
 
 
-def checkout(root, edits=None):
+def launch(pool, task, *args):
+    """Return a callable for the result of one read-only probe.
+
+    Without a pool the probe runs only when its result is first needed, in the
+    order of a serial visit. With a pool it starts at once, and the caller
+    takes back a probe that no thread has started yet. Every result is
+    consumed in the serial order, so the first failure is the same one.
+    """
+    if pool is None:
+        return lambda: task(*args)
+    future = pool.submit(task, *args)
+
+    def result():
+        if future.cancel():
+            return task(*args)
+        return future.result()
+    return result
+
+
+def settle(get):
+    """Finish a probe early and raise any failure later, at its serial place."""
+    try:
+        value = get()
+    except Exception as error:
+        def again(error=error):
+            raise error
+        return again
+    return lambda: value
+
+
+def git_probes(pool, delta):
+    # Each probe runs in its own temporary Cargo directory with optional Git
+    # locks disabled, exactly like the serial calls.
+    probes = dict(top=launch(pool, run, "git", "rev-parse", "--show-toplevel"),
+                  others=launch(pool, run, "git", "ls-files", "--others", "-z"))
+    if delta:
+        probes["diff"] = launch(pool, run, "git", "diff", "--no-ext-diff", "--no-textconv",
+                                "--name-only", "-z", "--")
+    probes["stage"] = launch(pool, run, "git", "ls-files", "--stage", "-z")
+    probes["head"] = launch(pool, run, "git", "rev-parse", "--verify", "HEAD")
+    return probes
+
+
+def fetch_blobs(oids):
+    """Read the original bytes of edited files with one batch Git call."""
+    out = run("git", "--no-replace-objects", "cat-file", "--batch",
+              data=b"".join(oid + b"\n" for oid in oids))
+    found, at = {}, 0
+    for oid in oids:
+        end = out.find(b"\n", at)
+        eligible(end >= 0, "cannot confirm the complete offline workspace and tools")
+        head = out[at:end].split(b" ")
+        if head == [oid, b"missing"]:
+            found[oid] = None
+            at = end + 1
+            continue
+        eligible(len(head) == 3 and head[0] == oid and head[1] == b"blob" and head[2].isdigit(),
+                 "cannot confirm the complete offline workspace and tools")
+        size, start = int(head[2]), end + 1
+        blob = out[start:start + size]
+        eligible(len(blob) == size and out[start + size:start + size + 1] == b"\n",
+                 "cannot confirm the complete offline workspace and tools")
+        found[oid] = (size, hashlib.sha256(blob).digest())
+        at = start + size + 1
+    eligible(at == len(out), "cannot confirm the complete offline workspace and tools")
+    return found
+
+
+class Hasher:
+    """Hash tracked files with read_checked, optionally on several threads.
+
+    A queued job owns a duplicate of its verified parent descriptor, so every
+    open, lstat and fstat check is the one a serial visit performs, and the
+    number of such descriptors stays bounded. Results are kept by Git row.
+    """
+
+    def __init__(self, workers, pool):
+        self.results = {}
+        self.failed = False
+        self.pool = pool if workers > 1 else None
+        if self.pool is not None:
+            self.limit = 16 * workers
+            self.queue = SimpleQueue()
+            self.slots = threading.Semaphore(self.limit)
+            self.helpers = [pool.submit(self.drain) for _ in range(workers - 1)]
+
+    def hash(self, index, name, s, fd):
+        try:
+            self.results[index] = read_checked(name, s, fd)
+        except Exception as error:
+            self.results[index] = error
+            self.failed = True
+
+    def work(self, job):
+        index, name, s, fd = job
+        try:
+            self.hash(index, name, s, fd)
+        finally:
+            try:
+                os.close(fd)
+            except Exception as error:
+                if not isinstance(self.results.get(index), Exception):
+                    self.results[index] = error
+                self.failed = True
+            finally:
+                self.slots.release()
+
+    def drain(self):
+        while True:
+            job = self.queue.get()
+            if job is None:
+                return
+            self.work(job)
+
+    def add(self, index, name, s, parent_fd):
+        if self.pool is None:
+            self.hash(index, name, s, parent_fd)
+            return
+        # Take a slot, running queued jobs here while every slot is taken.
+        while not self.slots.acquire(blocking=False):
+            try:
+                job = self.queue.get_nowait()
+            except Empty:
+                # Other threads hold all remaining jobs and release slots.
+                self.slots.acquire()
+                break
+            self.work(job)
+        try:
+            fd = os.dup(parent_fd)
+        except BaseException:
+            self.slots.release()
+            raise
+        self.queue.put((index, name, s, fd))
+
+    def finish(self):
+        """Complete every queued job and close every duplicate descriptor."""
+        if self.pool is None:
+            return
+        while True:
+            try:
+                job = self.queue.get_nowait()
+            except Empty:
+                break
+            self.work(job)
+        for _ in range(self.limit):
+            self.slots.acquire()
+        for _ in range(self.limit):
+            self.slots.release()
+        active = []
+        for helper in self.helpers:
+            if not helper.cancel():
+                self.queue.put(None)
+                active.append(helper)
+        for helper in active:
+            helper.result()
+
+    def result(self, index):
+        value = self.results[index]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+def checkout(root, edits=None, workers=1, pool=None, git=None, blobs=None):
     # No ignored or untracked files and no linked trees. Never read untracked
     # files, .git contents or a configuration outside the declared scope.
-    top = run("git", "rev-parse", "--show-toplevel").removesuffix(b"\n")
+    if git is None:
+        git = git_probes(None, edits is not None)
+    if blobs is None:
+        blobs = {}
+    top = git["top"]().removesuffix(b"\n")
     eligible(top == os.fsencode(root), "invoke from the Git repository root")
-    eligible(not run("git", "ls-files", "--others", "-z"), "untracked or ignored input")
+    eligible(not git["others"](), "untracked or ignored input")
     changed = set()
     if edits is not None:
         # Git supplies hints only. Every live file is still opened and hashed.
-        changed = set(run("git", "diff", "--no-ext-diff", "--no-textconv",
-                          "--name-only", "-z", "--").split(b"\0")) - {b""}
+        changed = set(git["diff"]().split(b"\0")) - {b""}
         eligible(0 < len(changed) <= 32, "delta requires 1 to 32 unstaged Rust source edits")
-    entries = run("git", "ls-files", "--stage", "-z").split(b"\0")
+    entries = git["stage"]().split(b"\0")
     h = hashlib.sha256()
-    feed(h, run("git", "rev-parse", "--verify", "HEAD"))
+    feed(h, git["head"]())
     # Hold only the ancestors of the current file. Resolve each path relative
     # to the verified directory descriptor and never follow parent aliases.
+    # The walk stays on this thread. Files may be hashed on others, and the
+    # results are applied below strictly in Git order.
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     check_dir(root)
     base = os.fsencode(root)
     dirs = {base: facts(os.lstat(root))}
+    rows = []
+    stop = None
     stack = [(None, base, os.open(base, flags))]
     try:
-        require(facts(os.fstat(stack[0][2])) == dirs[base], "changed root")
-        for row in entries:
-            if not row:
-                continue
-            head, name = row.split(b"\t", 1)
-            mode, oid, stage = head.split()
-            eligible(mode in (b"100644", b"100755") and stage == b"0",
-                     "linked, nested or unmerged source")
-            parts = name.split(b"/")
-            eligible(not any(c in (b"", b".", b"..") for c in parts), "missing or aliased tracked file")
-            n = 1
-            while n < len(stack) and n < len(parts) and stack[n][0] == parts[n-1]:
-                n += 1
-            while len(stack) > n:
-                os.close(stack.pop()[2])
-            try:
-                for component in parts[n-1:-1]:
-                    _, parent, parent_fd = stack[-1]
-                    address = parent + b"/" + component
-                    info = os.lstat(component, dir_fd=parent_fd)
-                    eligible(stat.S_ISDIR(info.st_mode), "missing or aliased tracked file")
-                    fd = os.open(component, flags, dir_fd=parent_fd)
-                    stack.append((component, address, fd))
-                    saved = dirs.setdefault(address, facts(info))
-                    require(facts(os.fstat(fd)) == saved == facts(info), "changed ancestor")
-                parent_fd = stack[-1][2]
-                s = os.lstat(parts[-1], dir_fd=parent_fd)
-            except (FileNotFoundError, NotADirectoryError) as exc:
-                raise Unsupported("missing or aliased tracked file") from exc
-            eligible(stat.S_ISREG(s.st_mode), "missing or aliased tracked file")
-            raw = read_checked(parts[-1], s, parent_fd)
-            size = s.st_size
-            if name in changed:
-                path = root/os.fsdecode(name)
-                eligible(path.suffix == ".rs" and path.name != "build.rs", "non-source edit")
-                blob = run("git", "--no-replace-objects", "cat-file", "blob", oid.decode("ascii"))
-                original = hashlib.sha256(blob).digest()
-                eligible(raw != original, "expected an unstaged content edit")
-                # The receipt authenticates the reconstructed baseline, including
-                # HEAD, the exact index row, the live mode and the original bytes.
-                # Retain the substituted live inputs for the second pass.
-                edits[path] = (s.st_mtime_ns, s.st_ctime_ns, s.st_dev, s.st_ino, size, raw)
-                size, raw = len(blob), original
-                changed.remove(name)
-            feed(h, row)
-            feed(h, encode([s.st_mode, size]))
-            feed(h, raw)
-        eligible(not changed, "edit outside the tracked source tree")
-        verify_dirs(root, dirs)
-        return h.hexdigest()
+        # Helpers wait on the queue until finish() releases them.
+        hasher = Hasher(workers, pool)
+        try:
+            require(facts(os.fstat(stack[0][2])) == dirs[base], "changed root")
+            for row in entries:
+                if hasher.failed:
+                    # An earlier row already fails below, in Git order.
+                    break
+                if not row:
+                    continue
+                head, name = row.split(b"\t", 1)
+                mode, oid, stage = head.split()
+                eligible(mode in (b"100644", b"100755") and stage == b"0",
+                         "linked, nested or unmerged source")
+                parts = name.split(b"/")
+                eligible(not any(c in (b"", b".", b"..") for c in parts), "missing or aliased tracked file")
+                n = 1
+                while n < len(stack) and n < len(parts) and stack[n][0] == parts[n-1]:
+                    n += 1
+                while len(stack) > n:
+                    os.close(stack.pop()[2])
+                try:
+                    for component in parts[n-1:-1]:
+                        _, parent, parent_fd = stack[-1]
+                        address = parent + b"/" + component
+                        info = os.lstat(component, dir_fd=parent_fd)
+                        eligible(stat.S_ISDIR(info.st_mode), "missing or aliased tracked file")
+                        fd = os.open(component, flags, dir_fd=parent_fd)
+                        stack.append((component, address, fd))
+                        saved = dirs.setdefault(address, facts(info))
+                        require(facts(os.fstat(fd)) == saved == facts(info), "changed ancestor")
+                    parent_fd = stack[-1][2]
+                    s = os.lstat(parts[-1], dir_fd=parent_fd)
+                except (FileNotFoundError, NotADirectoryError) as exc:
+                    raise Unsupported("missing or aliased tracked file") from exc
+                eligible(stat.S_ISREG(s.st_mode), "missing or aliased tracked file")
+                hasher.add(len(rows), parts[-1], s, parent_fd)
+                rows.append((row, name, oid, s))
+        except Exception as error:
+            # Raised below after every earlier row, as in a serial visit.
+            stop = error
+        finally:
+            hasher.finish()
     finally:
         while stack:
             os.close(stack.pop()[2])
 
+    def source(name):
+        path = root/os.fsdecode(name)
+        return path, path.suffix == ".rs" and path.name != "build.rs"
 
-def identity(tool, cargo, target, args, edits=None):
+    fetched = False
+    for index, (row, name, oid, s) in enumerate(rows):
+        raw = hasher.result(index)
+        size = s.st_size
+        if name in changed:
+            path, ok = source(name)
+            eligible(ok, "non-source edit")
+            if oid not in blobs and not fetched:
+                # Git objects are content addressed, so one batch read of
+                # the remaining edited sources replaces one process per file.
+                fetched = True
+                wanted = sorted({o for _, m, o, _ in rows[index:] if m in changed and source(m)[1]}
+                                - set(blobs))
+                blobs.update((o, v) for o, v in fetch_blobs(wanted).items() if v is not None)
+            eligible(oid in blobs, "cannot confirm the complete offline workspace and tools")
+            blob_size, original = blobs[oid]
+            eligible(raw != original, "expected an unstaged content edit")
+            # The receipt authenticates the reconstructed baseline, including
+            # HEAD, the exact index row, the live mode and the original bytes.
+            # Retain the substituted live inputs for the second pass.
+            edits[path] = (s.st_mtime_ns, s.st_ctime_ns, s.st_dev, s.st_ino, size, raw)
+            size, raw = blob_size, original
+            changed.remove(name)
+        feed(h, row)
+        # Byte for byte encode([mode, size]) for these integers.
+        feed(h, f"[{s.st_mode},{size}]".encode())
+        feed(h, raw)
+    if stop is not None:
+        raise stop
+    eligible(not changed, "edit outside the tracked source tree")
+    verify_dirs(root, dirs)
+    return h.hexdigest()
+
+
+def toolchain(cargo, fetch):
+    # The metadata query neither builds nor targets a shared workspace. It
+    # starts as soon as the host is known.
+    version = run("rustc", "-vV")
+    host = next(s[6:].decode() for s in version.splitlines() if s.startswith(b"host: "))
+    data = None
+    if fetch:
+        data = run(cargo, "metadata", "--format-version=1", "--filter-platform", host,
+                   "--locked", "--offline")
+    return version, host, data
+
+
+def workspace(data, root, delta):
+    # Only dependency locations are examined. No paths appear in the receipt.
+    eligible(Path(data["workspace_root"]) == root, "unexpected workspace")
+    packages, scripts = set(), set()
+    for p in data["packages"]:
+        if p.get("source") is not None:
+            continue
+        paths = [p["manifest_path"], *[v["path"] for v in p["dependencies"] if v.get("path")],
+                 *[t["src_path"] for t in p["targets"]]]
+        eligible(all(Path(v).resolve().is_relative_to(root) for v in paths), "external source tree")
+        if delta:
+            packages.add(Path(p["manifest_path"]).parent)
+            scripts.update(Path(t["src_path"]).resolve() for t in p["targets"]
+                           if "custom-build" in t["kind"])
+    return packages, scripts
+
+
+def identity(tool, cargo, target, args, edits=None, workers=1, prior_meta=None):
+    """Return the input key and the facts a second pass in this process may reuse."""
+    require(type(workers) is int and 1 <= workers <= 4, "unexpected worker count")
     root = Path.cwd()
     check_dir(root)
     require(args[:3] == ["clippy", "--target-dir", str(target)], "unexpected invocation")
@@ -316,40 +540,64 @@ def identity(tool, cargo, target, args, edits=None):
              "external Clippy config")
     eligible(not any((root/".cargo"/name).exists() for name in ("config", "config.toml")),
              "local Cargo configuration requires operator review")
-    tree = checkout(root, edits)
-    # The metadata query neither builds nor targets a shared workspace. Only
-    # dependency locations are examined. No paths appear in the receipt.
-    version = run("rustc", "-vV")
-    host = next(s[6:].decode() for s in version.splitlines() if s.startswith(b"host: "))
+    # No process starts before every check above has passed.
     query = args[:args.index("--")] if "--" in args else args
-    eligible(not any(x in ("--no-default-features", "--all-features") or
-                     x.startswith(("--features", "-F")) for x in query),
-             "custom feature selections require operator review")
-    data = json.loads(run(cargo, "metadata", "--format-version=1", "--filter-platform", host,
-                          "--locked", "--offline"))
-    eligible(Path(data["workspace_root"]) == root, "unexpected workspace")
-    packages, scripts = set(), set()
-    for p in data["packages"]:
-        if p.get("source") is not None:
-            continue
-        paths = [p["manifest_path"], *[v["path"] for v in p["dependencies"] if v.get("path")],
-                 *[t["src_path"] for t in p["targets"]]]
-        eligible(all(Path(v).resolve().is_relative_to(root) for v in paths), "external source tree")
-        if edits is not None:
-            packages.add(Path(p["manifest_path"]).parent)
-            scripts.update(Path(t["src_path"]).resolve() for t in p["targets"]
-                           if "custom-build" in t["kind"])
-    for path in edits or ():
-        owner = next((d for d in path.parents if (d/"Cargo.toml").is_file()), None)
-        eligible(owner in packages and path.relative_to(owner).parts[0] in ("src", "tests")
-                 and path not in scripts, "edit outside ordinary package sources and tests")
-    versions = [digest(run(cargo, "--version", "--verbose")), digest(version),
-                digest(run(cargo, "clippy", "--version"))]
+    custom = any(x in ("--no-default-features", "--all-features") or
+                 x.startswith(("--features", "-F")) for x in query)
     # Only the two values Blink overrides in the child are excluded.
     env = {k: v for k, v in os.environ.items()
            if k not in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")}
-    return digest(encode([FORMAT, str(root), tool, stamp(Path(tool))[0].hex(), cargo,
-                          args[3:], str(target), tree, versions, configs, digest(encode(env))]))
+    delta = edits is not None
+    pool = ThreadPoolExecutor(max_workers=workers - 1) if workers > 1 else None
+    try:
+        # Independent read-only probes, most expensive first. Only the first
+        # pass of a restore queries metadata before the tree is known.
+        chain = launch(pool, toolchain, cargo, prior_meta is None and not custom)
+        git = git_probes(pool, delta)
+        cargo_version = launch(pool, run, cargo, "--version", "--verbose")
+        clippy_version = launch(pool, run, cargo, "clippy", "--version")
+        tool_stamp = launch(pool, stamp, Path(tool))
+        blobs = {}
+        tree = checkout(root, edits, workers, pool, git, blobs)
+        version, host, data = chain()
+        eligible(not custom, "custom feature selections require operator review")
+
+        def facts_key(versions, tool_hex):
+            return [str(root), tool, tool_hex, cargo, args, str(target), tree, host, query,
+                    versions, configs, digest(encode(env)), delta]
+
+        reuse = None
+        if prior_meta is not None:
+            # Everything is recomputed in this pass. Metadata is reused only
+            # when every value it could depend on is exactly the same.
+            cargo_version, clippy_version, tool_stamp = map(settle, (cargo_version, clippy_version,
+                                                                     tool_stamp))
+            try:
+                key = facts_key([digest(cargo_version()), digest(version), digest(clippy_version())],
+                                tool_stamp()[0].hex())
+            except Exception:
+                key = None
+            if key is not None and key == prior_meta["key"]:
+                reuse = prior_meta["packages"], prior_meta["scripts"]
+        if reuse is not None:
+            packages, scripts = reuse
+        else:
+            if data is None:
+                data = run(cargo, "metadata", "--format-version=1", "--filter-platform", host,
+                           "--locked", "--offline")
+            packages, scripts = workspace(json.loads(data), root, delta)
+        for path in edits or ():
+            owner = next((d for d in path.parents if (d/"Cargo.toml").is_file()), None)
+            eligible(owner in packages and path.relative_to(owner).parts[0] in ("src", "tests")
+                     and path not in scripts, "edit outside ordinary package sources and tests")
+        versions = [digest(cargo_version()), digest(version), digest(clippy_version())]
+        tool_hex = tool_stamp()[0].hex()
+        meta = dict(key=facts_key(versions, tool_hex), packages=packages, scripts=scripts, blobs=blobs)
+        return digest(encode([FORMAT, str(root), tool, tool_hex, cargo,
+                              args[3:], str(target), tree, versions, configs, digest(encode(env))])), meta
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
 
 
 def write_record(out, source, profile, workers=1):
@@ -380,12 +628,152 @@ def read_record(path):
     return r
 
 
+def donor(origin, edited_at=None):
+    """Check a donor using O_DIRECTORY | O_NOFOLLOW descriptors."""
+    folders, files = [], []
+    ids = set()
+    size = 0
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def visit(path, rel, expected=None):
+        nonlocal size
+        info = os.lstat(path) if expected is None else expected
+        require(stat.S_ISDIR(info.st_mode), "linked directory")
+        fd = os.open(path, flags)
+        try:
+            require(facts(os.fstat(fd)) == facts(info), "directory changed")
+            if edited_at is not None:
+                check_age(info, edited_at)
+            folders.append((rel, info))
+            with os.scandir(fd) as it:
+                entries = list(it)
+            below = []
+            for entry in entries:
+                s = os.lstat(entry.name, dir_fd=fd)
+                if stat.S_ISDIR(s.st_mode):
+                    below.append((entry.name, s))
+                else:
+                    require(stat.S_ISREG(s.st_mode), "unsupported donor file")
+                    check_age(s, edited_at)
+                    size += s.st_size
+                    ids.add((s.st_dev, s.st_ino))
+                    files.append((rel + entry.name, s))
+        finally:
+            os.close(fd)
+        for name, s in below:
+            visit(os.path.join(path, name), rel + name + "/", s)
+    visit(str(origin), "")
+    return folders, files, size, ids
+
+
+def copy_file(src, dst, s):
+    """Copy one verified regular donor file into a new private file."""
+    import fcntl
+    try:
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError as exc:
+        raise Unsupported("donor changed") from exc
+    try:
+        eligible(facts(os.fstat(fd)) == facts(s), "donor changed")
+        out = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.ioctl(out, FICLONE, fd)
+            except OSError:
+                done = 0
+                try:
+                    while done < s.st_size:
+                        n = os.copy_file_range(fd, out, s.st_size - done, done, done)
+                        if not n:
+                            break
+                        done += n
+                except OSError:
+                    while done < s.st_size:
+                        part = os.pread(fd, min(1 << 20, s.st_size - done), done)
+                        if not part:
+                            break
+                        written = 0
+                        while written < len(part):
+                            n = os.pwrite(out, part[written:], done + written)
+                            if n <= 0:
+                                raise OSError("zero-byte write")
+                            written += n
+                        done += written
+                eligible(done == s.st_size, "donor changed")
+            os.fchmod(out, stat.S_IMODE(s.st_mode))
+            os.utime(out, ns=(s.st_atime_ns, s.st_mtime_ns))
+        finally:
+            os.close(out)
+    finally:
+        os.close(fd)
+
+
+def replicate(origin, clone, folders, files, workers):
+    """Like cp --reflink=auto -a of a checked donor, on several threads.
+
+    The copy is verified afterwards exactly as a cp copy would be.
+    """
+    for rel, _ in folders:
+        path = os.path.join(clone, rel) if rel else clone
+        os.mkdir(path, 0o700)
+        os.chmod(path, 0o700)
+    first, links, jobs = {}, [], []
+    for rel, s in files:
+        key = (s.st_dev, s.st_ino)
+        if s.st_nlink > 1 and key in first:
+            # cp -a keeps hard links within the copied tree.
+            links.append((first[key], rel))
+            continue
+        first[key] = rel
+        jobs.append((rel, s))
+    pending = SimpleQueue()
+    for job in sorted(jobs, key=lambda j: -j[1].st_size):
+        pending.put(job)
+    failures = []
+
+    def drain():
+        while not failures:
+            try:
+                rel, s = pending.get_nowait()
+            except Empty:
+                return
+            try:
+                copy_file(os.path.join(origin, rel), os.path.join(clone, rel), s)
+            except Exception as error:
+                failures.append(error)
+
+    n = min(workers - 1, len(jobs))
+    with ThreadPoolExecutor(max_workers=max(n, 1)) as pool:
+        tasks = [pool.submit(drain) for _ in range(n)]
+        drain()
+        for task in tasks:
+            task.result()
+    if failures:
+        # Any hard failure wins over a changed donor.
+        raise next((e for e in failures if not isinstance(e, Unsupported)), failures[0])
+    for source, rel in links:
+        os.link(os.path.join(clone, source), os.path.join(clone, rel), follow_symlinks=False)
+    # Modes and times last, deepest first, so read-only donors copy too.
+    for rel, s in reversed(folders):
+        path = os.path.join(clone, rel) if rel else clone
+        os.chmod(path, stat.S_IMODE(s.st_mode))
+        os.utime(path, ns=(s.st_atime_ns, s.st_mtime_ns))
+
+
+def duplicate(origin, clone, folders, files, workers):
+    if workers > 1 and len(files) >= 16:
+        replicate(str(origin), str(clone), folders, files, workers)
+    else:
+        subprocess.run(["cp", "--reflink=auto", "-a", "--", origin, clone], check=True, timeout=1200)
+
+
 def restore(pin, tool, cargo, target, args, profile, delta=False, workers=1):
     eligible(os.path.lexists(pin), "no receipt at the requested location")
     r = read_record(pin)
     eligible(r["selection"] == target.name, "different package set or policy")
     edits = {} if delta else None
-    eligible(r["inputs"] == identity(tool, cargo, target, args, edits), "inputs changed")
+    inputs, meta = identity(tool, cargo, target, args, edits, workers)
+    eligible(r["inputs"] == inputs, "inputs changed")
     edited_at = min(v[0] for v in edits.values()) if delta else None
     origin = pin.parent/r["selection"]
     eligible(os.path.lexists(origin), "the donor is no longer present")
@@ -397,24 +785,30 @@ def restore(pin, tool, cargo, target, args, profile, delta=False, workers=1):
     check_dir(staging)
     require(shutil.disk_usage(staging).free > r["target"]["bytes"] + (1 << 30),
             "requires room for the entire copy and 1 GiB free")
-    original = set()
-    size = 0
-    for p in file_list(origin, edited_at):
-        info = p.lstat()
-        require(stat.S_ISREG(info.st_mode), "unsupported donor file")
-        check_age(info, edited_at)
-        size += info.st_size
-        original.add((info.st_dev, info.st_ino))
+    folders, files, size, original = donor(origin, edited_at)
     eligible(size == r["target"]["bytes"], "donor changed")
     with tempfile.TemporaryDirectory(dir=staging, prefix=".restore-") as temp:
         clone = Path(temp)/"copy"
-        subprocess.run(["cp", "--reflink=auto", "-a", "--", origin, clone], check=True, timeout=1200)
-        stamp_copy, private = inventory(clone, profile, edited_at, workers)
-        eligible(stamp_copy == r["target"], "copy content changed")
-        require(private.isdisjoint(original), "linked files in copy")
+        duplicate(origin, clone, folders, files, workers)
+        verify_dirs(origin, {os.path.join(str(origin), rel.rstrip("/")) if rel else str(origin): facts(s)
+                             for rel, s in folders})
         after = {} if delta else None
-        eligible(r["inputs"] == identity(tool, cargo, target, args, after) and edits == after,
-                 "inputs changed during copy")
+        if workers > 1:
+            # The second pass needs one thread and the copy check keeps the
+            # rest of the grant. Both finish before any gate is evaluated,
+            # and the gates run in the serial order.
+            with ThreadPoolExecutor(max_workers=1) as side:
+                second = side.submit(identity, tool, cargo, target, args, after, 1, meta)
+                stamp_copy, private = inventory(clone, profile, edited_at, workers - 1)
+                eligible(stamp_copy == r["target"], "copy content changed")
+                require(private.isdisjoint(original), "linked files in copy")
+                now = second.result()[0]
+        else:
+            stamp_copy, private = inventory(clone, profile, edited_at, workers)
+            eligible(stamp_copy == r["target"], "copy content changed")
+            require(private.isdisjoint(original), "linked files in copy")
+            now = identity(tool, cargo, target, args, after, 1, meta)[0]
+        eligible(r["inputs"] == now and edits == after, "inputs changed during copy")
         require(not os.path.lexists(target) and read_record(pin) == r, "destination or pin changed")
         if delta:
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -443,7 +837,8 @@ def main(mode, value, tool, cargo, out, *args, workers=1):
             require(not os.path.lexists(target), "destination appeared on a miss")
             note(str(error) + ", running without a lint snapshot")
             return "miss"
-    key = identity(tool, cargo, target, args)
+    # Record runs start and finish in separate processes. Nothing is cached.
+    key = identity(tool, cargo, target, args, workers=workers)[0]
     if mode == "start":
         return key
     require(mode == "finish" and key == value, "inputs changed during linting")

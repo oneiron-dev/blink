@@ -1389,6 +1389,638 @@ printf '%s\n' "$@" > "$TRACE/cargo-call"
         let args = a["args"].as_array().unwrap();
         assert_eq!(args[args.len() - 1], "--prime-from-lint");
     }
+
+    const HELPER: &str = include_str!("../src/lint/snapshot.py");
+    // Builds a fixed target tree and a fixed Git checkout, compares the
+    // helper with a plain path-based digest of blink-lint-linux-1 for every
+    // worker count and copy method, and prints both digests.
+    const FORMAT_CHECK: &str = r##"import hashlib, json, os, stat, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+snap = {"__name__": "blink_snapshot_format"}
+exec(compile(sys.argv[1], "snapshot.py", "exec"), snap)
+base = Path(sys.argv[2]).resolve(strict=True)
+new = "replicate" in snap
+
+
+def feed(h, value):
+    h.update(len(value).to_bytes(8, "little"))
+    h.update(value)
+
+
+def body(i, size):
+    seed = hashlib.sha256(str(i).encode()).digest()
+    return (seed * (size // 32 + 1))[:size]
+
+
+def reference_inventory(root):
+    # blink-lint-linux-1 target digest, serial and path based.
+    h, files, total = hashlib.sha256(), 0, 0
+    paths = [p for p in root.rglob("*") if not p.is_dir()]
+    for p in sorted(paths, key=lambda p: p.relative_to(root).parts):
+        s = p.lstat()
+        feed(h, os.fsencode(str(p.relative_to(root))))
+        feed(h, json.dumps([s.st_mode, s.st_size, s.st_mtime_ns], separators=(",", ":")).encode())
+        feed(h, hashlib.sha256(p.read_bytes()).digest())
+        files, total = files + 1, total + s.st_size
+    return dict(files=files, bytes=total, digest=h.hexdigest())
+
+
+def reference_checkout(root):
+    # blink-lint-linux-1 source digest of a clean checkout, path based.
+    git = lambda *a: subprocess.run(["git", *a], cwd=root, check=True, capture_output=True).stdout
+    h = hashlib.sha256()
+    feed(h, git("rev-parse", "--verify", "HEAD"))
+    for row in git("ls-files", "--stage", "-z").split(b"\0"):
+        if row:
+            p = root/os.fsdecode(row.split(b"\t", 1)[1])
+            s = p.lstat()
+            feed(h, row)
+            feed(h, json.dumps([s.st_mode, s.st_size], separators=(",", ":")).encode())
+            feed(h, hashlib.sha256(p.read_bytes()).digest())
+    return h.hexdigest()
+
+
+# A fixed target tree: names, bytes, modes and times give a fixed digest.
+target = base/"target"
+sizes = [0, 1, 31, 1000, 4096, 65537, 256 * 1024, 300 * 1024, 1024 * 1024 + 3, 2 * 1024 * 1024 + 7]
+folders = ["debug", "debug/deps", "debug/.fingerprint/demo-0f", "debug/build/odd name \u00e9", "debug/incremental"]
+for f in folders:
+    (target/f).mkdir(parents=True, exist_ok=True)
+for i in range(60):
+    p = target/folders[i % len(folders)]/f"out-{i:02d}{['', '.rmeta', '.d', '-x', 'B'][i % 5]}"
+    p.write_bytes(body(i, sizes[i % len(sizes)]))
+    os.chmod(p, [0o644, 0o755, 0o600, 0o444][i % 4])
+    os.utime(p, ns=(1_600_000_000_000_000_000, 1_600_000_000_123_456_789 + i))
+raw = os.fsencode(str(target/"debug/deps")) + b"/raw-\xff\xfe"
+fd = os.open(raw, os.O_CREAT | os.O_WRONLY, 0o644)
+os.write(fd, b"raw")
+os.close(fd)
+os.chmod(raw, 0o644)
+os.utime(raw, ns=(1_600_000_000_000_000_000, 1_600_000_000_999_999_999))
+
+golden = snap["inventory"](target, "debug")[0]
+assert golden == reference_inventory(target), (golden, reference_inventory(target))
+print("inventory", json.dumps(golden, sort_keys=True))
+if new:
+    for workers in (1, 2, 3, 4):
+        assert snap["inventory"](target, "debug", workers=workers)[0] == golden, workers
+
+# A fixed Git checkout. Dates, names and contents give a fixed HEAD.
+os.umask(0o022)
+repo = base/"repo"
+(repo/"crates/demo/src/nested").mkdir(parents=True)
+(repo/"crates/demo/tests").mkdir(parents=True)
+files = {"Cargo.toml": "[workspace]\nmembers = ['crates/demo']\n", "Cargo.lock": "version = 4\n",
+         "crates/demo/Cargo.toml": "[package]\nname = 'demo'\nversion = '0.1.0'\n",
+         "crates/demo/build.rs": "fn main() {}\n", "run.sh": "#!/bin/sh\nexit 0\n",
+         "crates/demo/tests/t.rs": "#[test]\nfn t() {}\n"}
+for i in range(120):
+    files[f"crates/demo/src/{'nested/' if i % 3 else ''}m{i:03d}.rs"] = f"pub fn f{i}() {{}}\n" * (i % 40 + 1)
+files["crates/demo/src/big.rs"] = "// " + "x" * (1536 * 1024) + "\n"
+for name, text in files.items():
+    (repo/name).write_text(text)
+os.chmod(repo/"run.sh", 0o755)
+env = dict(os.environ, GIT_AUTHOR_NAME="Blink", GIT_AUTHOR_EMAIL="blink@example.invalid",
+           GIT_COMMITTER_NAME="Blink", GIT_COMMITTER_EMAIL="blink@example.invalid",
+           GIT_AUTHOR_DATE="2027-01-01T00:00:00+0000", GIT_COMMITTER_DATE="2027-01-01T00:00:00+0000")
+cfg = ["-c", "init.defaultObjectFormat=sha1", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null"]
+for argv in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "fixed"]):
+    subprocess.run(["git", *cfg, *argv], cwd=repo, env=env, check=True, capture_output=True)
+os.chdir(repo)
+clean = snap["checkout"](repo)
+assert clean == reference_checkout(repo)
+print("checkout", clean)
+if new:
+    for workers in (1, 2, 3, 4):
+        with ThreadPoolExecutor(max_workers=max(workers - 1, 1)) as pool:
+            assert snap["checkout"](repo, None, workers, pool if workers > 1 else None) == clean, workers
+
+# Delta: the receipt covers the reconstructed baseline, so it equals the clean key.
+edited = ["crates/demo/src/m000.rs", "crates/demo/src/nested/m001.rs", "crates/demo/tests/t.rs"]
+for name in edited:
+    with open(repo/name, "a") as f:
+        f.write("// edited\n")
+reference = {}
+assert snap["checkout"](repo, reference) == clean
+assert sorted(str(p.relative_to(repo)) for p in reference) == sorted(edited)
+if new:
+    for workers in (1, 2, 3, 4):
+        edits, blobs = {}, {}
+        with ThreadPoolExecutor(max_workers=max(workers - 1, 1)) as pool:
+            assert snap["checkout"](repo, edits, workers, pool if workers > 1 else None, None, blobs) == clean
+        assert edits == reference and len(blobs) == len(edited), workers
+        again = {}
+        assert snap["checkout"](repo, again, 1, None, None, dict(blobs)) == clean and again == reference
+    # Misses keep their class: a manifest edit and an untracked file.
+    for change, reason in ((repo/"crates/demo/build.rs", "non-source edit"),
+                           (repo/"untracked.rs", "untracked or ignored input")):
+        change.write_text("fn main() { }\n")
+        for workers in (1, 4):
+            try:
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    snap["checkout"](repo, {}, workers, pool if workers > 1 else None)
+            except snap["Unsupported"] as error:
+                assert str(error) == reason, error
+            else:
+                raise AssertionError(reason)
+        subprocess.run(["git", "checkout", "-q", "--", "."], cwd=repo, check=True)
+        if change.name == "untracked.rs":
+            change.unlink()
+
+    # The parallel copy reproduces the verified facts with each copy method.
+    (target/"debug/readonly").mkdir()
+    (target/"debug/readonly/kept").write_bytes(b"kept")
+    os.utime(target/"debug/readonly/kept", ns=(1, 1_600_000_000_000_000_001))
+    os.link(target/"debug/deps/out-01.rmeta", target/"debug/linked")
+    os.chmod(target/"debug/readonly", 0o500)
+    expected = snap["inventory"](target, "debug")[0]
+    folders, files, size, original = snap["donor"](target)
+    assert size == expected["bytes"] and len(files) == expected["files"]
+    import fcntl
+
+    def refuse(*_):
+        raise OSError(95, "unsupported")
+    real = fcntl.ioctl, os.copy_file_range
+    for method, patch in (("clone", {}), ("range", {"ioctl": refuse}),
+                          ("read", {"ioctl": refuse, "copy_file_range": refuse})):
+        fcntl.ioctl = patch.get("ioctl", real[0])
+        os.copy_file_range = patch.get("copy_file_range", real[1])
+        for workers in (2, 4):
+            copy = base/f"copy-{method}-{workers}"
+            snap["replicate"](str(target), str(copy), folders, files, workers)
+            stamp, private = snap["inventory"](copy, "debug", workers=workers)
+            assert stamp == expected and private.isdisjoint(original), (method, workers)
+            assert stat.S_IMODE(os.lstat(copy/"debug/readonly").st_mode) == 0o500
+            assert os.lstat(copy/"debug/linked").st_ino == os.lstat(copy/"debug/deps/out-01.rmeta").st_ino
+            for rel, s in folders:
+                assert os.lstat(os.path.join(copy, rel)).st_mtime_ns == s.st_mtime_ns, rel
+            os.chmod(copy/"debug/readonly", 0o700)
+    fcntl.ioctl, os.copy_file_range = real
+    os.chmod(target/"debug/readonly", 0o700)
+print("ok")
+"##;
+    // Runs the helper with one change made right after the private copy.
+    const TAMPER: &str = r##"import os, sys
+from pathlib import Path
+
+snap = {"__name__": "blink_snapshot_tamper"}
+exec(compile(sys.argv[1], "snapshot.py", "exec"), snap)
+kind, victim = sys.argv[2], sys.argv[3]
+copy = snap["duplicate"]
+
+
+def tampered(origin, clone, *rest):
+    # Change an input or the private copy after the copy, before verification.
+    copy(origin, clone, *rest)
+    if kind == "source":
+        with open(victim, "a") as f:
+            f.write("// changed during the copy\n")
+    else:
+        path = max((p for p in Path(clone).rglob("*") if p.is_file()), key=lambda p: p.stat().st_size)
+        s = path.stat()
+        os.chmod(path, 0o600)
+        with open(path, "r+b") as f:
+            f.seek(-1, 2)
+            last = f.read(1)[0]
+            f.seek(-1, 2)
+            f.write(bytes([last ^ 1]))
+        os.chmod(path, s.st_mode & 0o7777)
+        os.utime(path, ns=(s.st_atime_ns, s.st_mtime_ns))
+
+
+snap["duplicate"] = tampered
+print(snap["cli"](sys.argv[4:]))
+"##;
+    const E2E: &[&str] = &[
+        "--no-deps",
+        "--locked",
+        "--offline",
+        "--all-targets",
+        "--message-format=json",
+    ];
+
+    #[test]
+    fn receipt_digests_are_golden_for_every_worker_count() {
+        let out = Project::new("snapshot-format");
+        let scratch = out.0.join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let run = Command::new("python3")
+            .args(["-I", "-B", "-c", FORMAT_CHECK, HELPER])
+            .arg(&scratch)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        // A failed check can leave a read-only directory behind.
+        Command::new("chmod")
+            .args(["-R", "u+rwx"])
+            .arg(&scratch)
+            .status()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(run.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                r#"inventory {"bytes": 22714485, "digest": "cb3d559ddde5182b5b579459057adc2d737b41140999b0f05b4d362b2a2c2f9c", "files": 61}"#,
+                "checkout 9123e12105d932e4d3c922386e722e9d78a3b1d2e3101b11ded624fef2289b7c",
+                "ok",
+            ]
+        );
+    }
+
+    fn diagnostics(stdout: &[u8]) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut finished = false;
+        for line in stdout
+            .split(|b| *b == b'\n')
+            .filter(|l| l.starts_with(b"{"))
+        {
+            let v: Value = serde_json::from_slice(line).unwrap();
+            match v["reason"].as_str() {
+                Some("build-finished") => finished = v["success"] == true,
+                Some("compiler-message") => {
+                    let m = &v["message"];
+                    if let Some(code) = m["code"]["code"].as_str() {
+                        let span = m["spans"]
+                            .as_array()
+                            .and_then(|s| s.iter().find(|s| s["is_primary"] == true))
+                            .cloned()
+                            .unwrap_or_default();
+                        found.push(format!(
+                            "{} {} {code} {} {}:{}",
+                            v["target"]["name"],
+                            m["level"],
+                            m["message"],
+                            span["file_name"],
+                            span["line_start"]
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(finished, "{}", String::from_utf8_lossy(stdout));
+        found.sort();
+        found
+    }
+
+    struct Bed {
+        p: Project,
+        out: Project,
+    }
+
+    impl Bed {
+        fn new(test: &str) -> Option<Self> {
+            let bed = Self {
+                p: Project::new(test),
+                out: Project::new(&format!("{test}-store")),
+            };
+            fs::create_dir(bed.out.0.join("home")).unwrap();
+            let probe = bed
+                .env(&mut Command::new(env!("CARGO")))
+                .args(["clippy", "--version"])
+                .output()
+                .unwrap();
+            if !probe.status.success() {
+                eprintln!("skipping: Clippy is not installed for this toolchain");
+                return None;
+            }
+            bed.p.write(
+                "src/lib.rs",
+                "mod extra;\npub use extra::*;\npub fn x(b: bool) -> bool {\n    if b { true } else { false }\n}\n",
+            );
+            bed.p.write(
+                "src/extra.rs",
+                "pub fn y(v: &Vec<u8>) -> usize {\n    v.len()\n}\n",
+            );
+            fs::create_dir(bed.p.0.join("tests")).unwrap();
+            bed.p.write(
+                "tests/t.rs",
+                "#[test]\nfn t() {\n    assert!(lint_demo::x(true));\n}\n",
+            );
+            Project::checked(
+                bed.env(&mut Command::new(env!("CARGO")))
+                    .args(["generate-lockfile", "--offline"]),
+                0,
+            );
+            bed.git(&["init", "-q"]);
+            bed.git(&["add", "-A"]);
+            bed.git(&["commit", "-q", "-m", "base"]);
+            Some(bed)
+        }
+
+        // One fixed environment for Cargo, Blink, Git and the helper, so
+        // that a direct helper run computes the same key as Blink.
+        fn env<'a>(&self, cmd: &'a mut Command) -> &'a mut Command {
+            for key in [
+                "RUSTC_WRAPPER",
+                "RUSTC_WORKSPACE_WRAPPER",
+                "RUSTC",
+                "RUSTDOC",
+                "RUSTFLAGS",
+                "CARGO_ENCODED_RUSTFLAGS",
+                "CARGO_BUILD_RUSTC_WRAPPER",
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+                "CARGO_BUILD_RUSTC",
+                "CARGO_BUILD_RUSTDOC",
+                "CARGO_BUILD_TARGET",
+                "CARGO_TARGET_DIR",
+                "CARGO_BUILD_TARGET_DIR",
+                "CARGO_BUILD_BUILD_DIR",
+                "CLIPPY_CONF_DIR",
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+            ] {
+                cmd.env_remove(key);
+            }
+            cmd.current_dir(&self.p.0)
+                .env("CARGO", env!("CARGO"))
+                .env("CARGO_HOME", self.out.0.join("home"))
+                .env("CARGO_NET_OFFLINE", "true")
+                .env("CARGO_TERM_COLOR", "never")
+                .env("CARGO_BUILD_JOBS", "4")
+        }
+
+        fn git(&self, args: &[&str]) {
+            Project::checked(
+                self.env(&mut Command::new("git"))
+                    .args([
+                        "-c",
+                        "user.name=Blink",
+                        "-c",
+                        "user.email=blink@example.invalid",
+                    ])
+                    .args([
+                        "-c",
+                        "commit.gpgsign=false",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                    ])
+                    .args(args),
+                0,
+            );
+        }
+
+        fn slot(&self) -> PathBuf {
+            self.out.0.join("slot")
+        }
+
+        fn blink(&self, extra: &[&std::ffi::OsStr]) -> Output {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_cargo-blink"));
+            self.env(&mut cmd)
+                .args(["blink", "clippy", "--target-dir"])
+                .arg(self.slot())
+                .args(extra)
+                .args(E2E);
+            Project::checked(&mut cmd, 0)
+        }
+
+        fn oracle(&self, name: &str) -> Vec<String> {
+            let mut cmd = Command::new(env!("CARGO"));
+            self.env(&mut cmd)
+                .arg("clippy")
+                .args(E2E)
+                .env("CARGO_TARGET_DIR", self.out.0.join(name));
+            diagnostics(&Project::checked(&mut cmd, 0).stdout)
+        }
+
+        // Call the helper exactly as Blink does, with any worker count.
+        fn helper(
+            &self,
+            tamper: Option<(&str, &std::path::Path)>,
+            workers: &str,
+            mode: &str,
+            value: &std::path::Path,
+        ) -> (String, String) {
+            let mut plan = Command::new(env!("CARGO_BIN_EXE_cargo-blink"));
+            self.env(&mut plan)
+                .args(["blink", "clippy", "--plan", "--target-dir"])
+                .arg(self.slot())
+                .args(E2E);
+            let plan: Value =
+                serde_json::from_slice(&Project::checked(&mut plan, 0).stdout).unwrap();
+            let mut cmd = Command::new("python3");
+            self.env(&mut cmd).args(["-I", "-B", "-c"]);
+            match tamper {
+                None => cmd.arg(HELPER),
+                Some((kind, victim)) => cmd.args([TAMPER, HELPER, kind]).arg(victim),
+            };
+            cmd.args([workers, mode])
+                .arg(value)
+                .arg(fs::canonicalize(env!("CARGO_BIN_EXE_cargo-blink")).unwrap())
+                .arg(env!("CARGO"))
+                .arg(plan["output_dir"].as_str().unwrap())
+                .args(
+                    plan["args"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|a| a.as_str().unwrap()),
+                );
+            let out = cmd.output().unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{stderr}");
+            (
+                String::from_utf8(out.stdout).unwrap().trim().to_owned(),
+                stderr,
+            )
+        }
+
+        // A miss leaves no selection and no partial copy behind.
+        fn missed(&self, result: (String, String), reason: &str) {
+            assert_eq!(result.0, "miss", "{}", result.1);
+            assert!(
+                result
+                    .1
+                    .contains(&format!("{reason}, running without a lint snapshot")),
+                "{}",
+                result.1
+            );
+            let parent = self.slot().join("blink-clippy");
+            if parent.exists() {
+                assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+                fs::remove_dir_all(self.slot()).unwrap();
+            }
+            assert!(!self.slot().exists());
+        }
+
+        fn append(&self, file: &str, extra: &str) {
+            let path = self.p.0.join(file);
+            let text = fs::read_to_string(&path).unwrap() + extra;
+            fs::write(path, text).unwrap();
+        }
+
+        fn clear(&self) {
+            fs::remove_dir_all(self.slot()).unwrap();
+        }
+    }
+
+    #[test]
+    fn recorded_lint_round_trips_through_copy_and_delta() {
+        use std::ffi::OsStr;
+        let Some(bed) = Bed::new("snapshot-e2e") else {
+            return;
+        };
+        let slot = bed.slot();
+        let base = bed.oracle("oracle-base");
+        assert!(base.len() >= 2, "{base:?}");
+
+        let record = bed.blink(&[OsStr::new("--record-lint")]);
+        assert_eq!(diagnostics(&record.stdout), base);
+        let stderr = String::from_utf8(record.stderr).unwrap();
+        let receipt = stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("Blink lint snapshot: private receipt "))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| panic!("{stderr}"));
+        let donor = bed.out.0.join("donor");
+        fs::rename(&slot, &donor).unwrap();
+        let pin = donor
+            .join("blink-clippy")
+            .join(receipt.file_name().unwrap());
+        let recorded: Value = serde_json::from_slice(&fs::read(&pin).unwrap()).unwrap();
+        // The input key is the same for every worker count.
+        for workers in ["1", "2", "3", "4"] {
+            let (key, _) = bed.helper(None, workers, "start", std::path::Path::new(""));
+            assert_eq!(key, recorded["inputs"].as_str().unwrap());
+        }
+
+        // Exact restore through Blink, then through the helper with one worker.
+        let hit = bed.blink(&[OsStr::new("--prime-from-lint"), pin.as_os_str()]);
+        assert!(String::from_utf8_lossy(&hit.stderr).contains("verified private copy"));
+        assert_eq!(diagnostics(&hit.stdout), base);
+        bed.clear();
+        for workers in ["1", "3"] {
+            let (status, _) = bed.helper(None, workers, "restore", &pin);
+            assert_eq!(status, "hit");
+            bed.clear();
+        }
+
+        // One edit, through Blink and through the serial helper.
+        let lib = bed.p.0.join("src/lib.rs");
+        bed.append(
+            "src/lib.rs",
+            "pub fn z(n: u32) -> bool {\n    if n > 3 { true } else { false }\n}\n",
+        );
+        let one = bed.oracle("oracle-one");
+        assert_ne!(one, base);
+        let delta = bed.blink(&[OsStr::new("--prime-from-base"), pin.as_os_str()]);
+        assert!(
+            String::from_utf8_lossy(&delta.stderr)
+                .contains("delta verified 1 edited Rust source file(s)")
+        );
+        assert_eq!(diagnostics(&delta.stdout), one);
+        bed.clear();
+        let (status, stderr) = bed.helper(None, "1", "delta", &pin);
+        assert_eq!(status, "hit");
+        assert!(stderr.contains("delta verified 1 edited Rust source file(s)"));
+        bed.clear();
+        // An edit that changes while the copy is made is a clean miss.
+        let edited = fs::read_to_string(&lib).unwrap();
+        for workers in ["1", "4"] {
+            let result = bed.helper(Some(("source", lib.as_path())), workers, "delta", &pin);
+            bed.missed(result, "inputs changed during copy");
+            fs::write(&lib, &edited).unwrap();
+        }
+
+        // Several edits, including an integration test.
+        bed.append(
+            "src/extra.rs",
+            "pub fn w(v: &Vec<u16>) -> usize {\n    v.len()\n}\n",
+        );
+        bed.append(
+            "tests/t.rs",
+            "#[test]\nfn u() {\n    let n = lint_demo::y(&vec![1]);\n    assert!(if n > 0 { true } else { false });\n}\n",
+        );
+        let three = bed.oracle("oracle-three");
+        assert_ne!(three, one);
+        let delta = bed.blink(&[OsStr::new("--prime-from-base"), pin.as_os_str()]);
+        assert!(
+            String::from_utf8_lossy(&delta.stderr)
+                .contains("delta verified 3 edited Rust source file(s)")
+        );
+        assert_eq!(diagnostics(&delta.stdout), three);
+        bed.clear();
+
+        // An edit older than the donor outputs never reuses the donor.
+        fs::File::options()
+            .write(true)
+            .open(&lib)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let cold = bed.blink(&[OsStr::new("--prime-from-base"), pin.as_os_str()]);
+        assert!(
+            String::from_utf8_lossy(&cold.stderr)
+                .contains("newer than every copied output, running without a lint snapshot")
+        );
+        assert_eq!(diagnostics(&cold.stdout), three);
+        bed.clear();
+        bed.git(&["checkout", "-q", "--", "."]);
+
+        // Changed inputs and a changed private copy are clean misses.
+        bed.p.write("notes.txt", "untracked\n");
+        let result = bed.helper(None, "4", "restore", &pin);
+        bed.missed(result, "untracked or ignored input");
+        fs::remove_file(bed.p.0.join("notes.txt")).unwrap();
+        let extra = bed.p.0.join("src/extra.rs");
+        for workers in ["1", "4"] {
+            let result = bed.helper(Some(("source", extra.as_path())), workers, "restore", &pin);
+            bed.missed(result, "inputs changed during copy");
+            bed.git(&["checkout", "-q", "--", "."]);
+            let result = bed.helper(Some(("copy", extra.as_path())), workers, "restore", &pin);
+            bed.missed(result, "copy content changed");
+        }
+        let (status, _) = bed.helper(None, "4", "restore", &pin);
+        assert_eq!(status, "hit");
+        bed.clear();
+
+        // A changed donor is refused, and Cargo still runs from scratch.
+        let selection = donor
+            .join("blink-clippy")
+            .join(recorded["selection"].as_str().unwrap());
+        let mut files: Vec<_> = walk(&selection);
+        files.sort_by_key(|p| std::cmp::Reverse(fs::metadata(p).unwrap().len()));
+        let victim = &files[0];
+        let mut bytes = fs::read(victim).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(victim, &bytes).unwrap();
+        let cold = bed.blink(&[OsStr::new("--prime-from-lint"), pin.as_os_str()]);
+        assert!(
+            String::from_utf8_lossy(&cold.stderr)
+                .contains("copy content changed, running without a lint snapshot")
+        );
+        assert_eq!(diagnostics(&cold.stdout), base);
+        bed.clear();
+        bytes.push(0);
+        fs::write(victim, &bytes).unwrap();
+        let result = bed.helper(None, "4", "restore", &pin);
+        bed.missed(result, "donor changed");
+    }
+
+    fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(walk(&path));
+            } else {
+                files.push(path);
+            }
+        }
+        files
+    }
 }
 
 #[test]
