@@ -670,10 +670,16 @@ fn same_working_directory_new_nearest_manifest() {
     let p = Project::new("implicit");
     p.write(
         "Cargo.toml",
-        "[workspace]\nmembers=['a','b']\ndefault-members=['a']\n",
+        "[workspace]\nmembers=['a']\nexclude=['b']\ndefault-members=['a']\n",
     );
-    fs::create_dir(p.0.join("b")).unwrap();
-    p.write("b/Cargo.toml", "[package]\nname='b'\nversion='0.0.0'\n");
+    for name in ["a", "b"] {
+        fs::create_dir_all(p.0.join(name).join("src")).unwrap();
+        p.write(&format!("{name}/src/lib.rs"), "pub fn x() {}\n");
+        p.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.0.0'\n"),
+        );
+    }
     let scope = || {
         let out = Project::checked(
             p.command()
@@ -876,11 +882,12 @@ exit 73
 }
 
 #[test]
-fn partial_globs_watch_member_lints_and_ignore_metadata() {
+fn partial_globs_watch_member_lints_and_metadata() {
     let p = Project::new("partial-glob");
     p.write("Cargo.toml", "[workspace]\nmembers=['crates/pack-*']\n");
     for name in ["pack-user", "driver"] {
-        fs::create_dir_all(p.0.join("crates").join(name)).unwrap();
+        fs::create_dir_all(p.0.join("crates").join(name).join("src")).unwrap();
+        p.write(&format!("crates/{name}/src/lib.rs"), "pub fn x() {}\n");
         p.write(
             &format!("crates/{name}/Cargo.toml"),
             &format!("[package]\nname='{name}'\nversion='0.1.0'\n"),
@@ -896,7 +903,15 @@ fn partial_globs_watch_member_lints_and_ignore_metadata() {
     let manifest = "crates/pack-user/Cargo.toml";
     let pkg = "[package]\nname='pack-user'\nversion='0.1.0'\n";
     p.write(manifest, &format!("{pkg}description='docs'\n"));
+    assert_ne!(initial, key());
+    p.write(manifest, pkg);
     assert_eq!(initial, key());
+    // The pattern does not select this package. Its metadata is irrelevant.
+    let other = "crates/driver/Cargo.toml";
+    let original = fs::read_to_string(p.0.join(other)).unwrap();
+    p.write(other, &format!("{original}description='docs'\n"));
+    assert_eq!(initial, key());
+    p.write(other, &original);
     p.write(manifest, &format!("{pkg}[lints.clippy]\neq_op='warn'\n"));
     let warning = key();
     assert_ne!(initial, warning);
@@ -953,8 +968,6 @@ fn recursive_glob_handles_zero_and_many_directories() {
             &format!("[package]\nname='{name}'\nversion='0.1.0'\n"),
         );
     }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("../..", p.0.join("groups/a/b/loop")).unwrap();
     let key = || p.plan(&["--workspace", "--no-deps"])["cache_scope"].clone();
     let initial = key();
     p.write(
@@ -975,6 +988,13 @@ fn recursive_glob_handles_zero_and_many_directories() {
         "too-many-arguments-threshold=3\n",
     );
     assert_ne!(after, key());
+    // The glob crate would follow a link to an ancestor without end.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../..", p.0.join("groups/a/b/loop")).unwrap();
+        let out = Project::checked(p.command().args(["--plan", "--workspace", "--no-deps"]), 2);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("recursive symlink cycle"));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2115,7 +2135,7 @@ fn compiler_response_files_are_rejected_before_output_or_execution() {
 }
 
 #[test]
-fn clippy_observes_member_msrv_without_rekeying_unrelated_metadata() {
+fn clippy_observes_member_msrv_and_description_separately() {
     let p = Project::new("msrv");
     fs::create_dir_all(p.0.join("sample/src")).unwrap();
     p.write(
@@ -2136,10 +2156,13 @@ fn clippy_observes_member_msrv_without_rekeying_unrelated_metadata() {
         p.plan(&["--no-deps", "-p", "sample", "--lib"])["cache_scope"].clone()
     };
     let low = key("rust-version='1.65'", "first");
-    assert_eq!(low, key("rust-version='1.65'", "second"));
-    assert_ne!(low, key("rust-version='1.80'", "second"));
-    assert_ne!(low, key("rust-version.workspace=true", "second"));
-    assert_ne!(low, key("", "second"));
+    assert_ne!(low, key("rust-version='1.65'", "second"));
+    assert_eq!(low, key("rust-version='1.65'", "first"));
+    let mut seen = std::collections::BTreeSet::from([low.as_str().unwrap().to_owned()]);
+    for version in ["rust-version='1.80'", "rust-version.workspace=true", ""] {
+        let scope = key(version, "first");
+        assert!(seen.insert(scope.as_str().unwrap().to_owned()), "{version}");
+    }
     assert_eq!(low, key("rust-version='1.65'", "first"));
     assert!(!p.0.join("seed").exists());
 }
@@ -2253,4 +2276,1097 @@ fn clippy_observes_workspace_beside_an_explicit_manifest_symlink() {
     fs::remove_file(p.0.join("graph/sample/clippy.toml")).unwrap();
     assert_eq!(initial, key());
     assert!(!p.0.join("seed").exists());
+}
+
+// Package metadata is an input to Clippy's Cargo lints, but rustc does not
+// track it. A changed answer must select another private target.
+// Together with a description and a README, these fields satisfy
+// clippy::cargo_common_metadata, so each edit below is one denial.
+const SAMPLE: &str = "[package]\nname='sample'\nversion='0.1.0'\nedition='2021'\nlicense='MIT'\nrepository='https://example.invalid/sample'\nkeywords=['sample']\ncategories=['development-tools']\n";
+const ABOUT: &str = "description='sample crate'\n";
+const LINT_SAMPLE: &[&str] = &["--no-deps", "-p", "sample", "--lib"];
+
+fn named(name: &str) -> String {
+    SAMPLE.replacen("sample", name, 1)
+}
+
+fn described(name: &str) -> String {
+    named(name) + ABOUT
+}
+
+impl Project {
+    fn member(&self, dir: &str, manifest: &str) {
+        fs::create_dir_all(self.0.join(dir).join("src")).unwrap();
+        self.write(&format!("{dir}/src/lib.rs"), "pub fn x() {}\n");
+        self.write(&format!("{dir}/Cargo.toml"), manifest);
+    }
+    fn package(test: &str, dir: &str, root: &str, manifest: &str) -> Self {
+        let p = Self::new(test);
+        p.write("Cargo.toml", root);
+        p.member(dir, manifest);
+        p
+    }
+    // A directory without the default package.
+    fn bare(test: &str) -> Self {
+        let p = Self::new(test);
+        fs::remove_file(p.0.join("Cargo.toml")).unwrap();
+        fs::remove_dir_all(p.0.join("src")).unwrap();
+        p
+    }
+    // Plan from a subdirectory. Any attempt to start Cargo fails the test.
+    fn scope_in(&self, dir: &str, args: &[&str]) -> String {
+        let out = Self::checked(
+            self.command()
+                .current_dir(self.0.join(dir))
+                .env("CARGO", self.0.join("unreachable"))
+                .arg("--plan")
+                .args(args),
+            0,
+        );
+        let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let scope = plan["cache_scope"].as_str().unwrap().to_owned();
+        let digest = scope.strip_prefix("v2-").unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(
+            digest
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        self.untouched();
+        scope
+    }
+    fn sample_scope(&self) -> String {
+        self.scope_in(".", LINT_SAMPLE)
+    }
+    fn untouched(&self) {
+        for path in ["seed", "intermediates", "target", "cargo"] {
+            assert!(!self.0.join(path).exists(), "{path}");
+        }
+    }
+    fn refused_in(&self, dir: &str, reason: &str) {
+        for mode in ["--plan", "--print", "--locked"] {
+            let out = Self::checked(
+                self.command()
+                    .current_dir(self.0.join(dir))
+                    .env("CARGO", self.0.join("unreachable"))
+                    .arg(mode)
+                    .args(LINT_SAMPLE),
+                2,
+            );
+            let text = String::from_utf8(out.stderr).unwrap();
+            assert!(text.contains(reason), "{mode}: {text}");
+            assert!(out.stdout.is_empty());
+        }
+        self.untouched();
+    }
+    fn refused(&self, reason: &str) {
+        self.refused_in(".", reason);
+    }
+    // A, B, B, A for one edit to one file.
+    fn edit_changes_scope(&self, file: &str, edited: &str, key: impl Fn() -> String) {
+        let original = fs::read_to_string(self.0.join(file)).unwrap();
+        assert_ne!(original, edited);
+        let before = key();
+        self.write(file, edited);
+        let changed = key();
+        assert_ne!(before, changed, "{file}");
+        assert_eq!(changed, key(), "{file}");
+        self.write(file, &original);
+        assert_eq!(before, key(), "{file}");
+    }
+    // Present, absent, present for a file that only has to exist.
+    fn presence_changes_scope(&self, file: &str, key: impl Fn() -> String) {
+        let path = self.0.join(file);
+        let words = fs::read_to_string(&path).unwrap();
+        let present = key();
+        fs::remove_file(&path).unwrap();
+        assert_ne!(present, key(), "{file}");
+        self.write(file, &words);
+        assert_eq!(present, key(), "{file}");
+    }
+}
+
+#[test]
+fn member_description_selects_another_scope_on_every_membership_route() {
+    let plain = described("sample");
+    let client = described("client");
+    for (name, dir, root) in [
+        (
+            "listed",
+            "sample",
+            "[workspace]\nmembers=['sample']\n".to_owned(),
+        ),
+        (
+            "glob",
+            "crates/sample",
+            "[workspace]\nmembers=['crates/*']\n".to_owned(),
+        ),
+        (
+            "implied",
+            "sample",
+            format!("{client}[workspace]\n[dependencies]\nsample={{path='sample'}}\n"),
+        ),
+        (
+            "shared-dependency",
+            "sample",
+            format!(
+                "{client}[workspace]\n[workspace.dependencies]\nsample={{path='sample'}}\n[dependencies]\nsample.workspace=true\n"
+            ),
+        ),
+    ] {
+        let p = Project::package(&format!("about-{name}"), dir, &root, &plain);
+        p.write("README.md", "Client\n");
+        p.write(&format!("{dir}/README.md"), "Sample\n");
+        let file = format!("{dir}/Cargo.toml");
+        for edited in [
+            SAMPLE.to_owned(),
+            format!("{SAMPLE}description='other'\n"),
+            format!("{SAMPLE}description=''\n"),
+        ] {
+            p.edit_changes_scope(&file, &edited, || p.sample_scope());
+            p.edit_changes_scope(&file, &edited, || p.scope_in(dir, LINT_SAMPLE));
+            p.edit_changes_scope(&file, &edited, || {
+                p.scope_in(".", &["--no-deps", "--lib", "--manifest-path", &file])
+            });
+        }
+    }
+}
+
+#[test]
+fn sibling_member_description_selects_another_scope() {
+    let p = Project::bare("about-sibling");
+    p.member("sample", &format!("{SAMPLE}workspace='../ws'\n{ABOUT}"));
+    p.write("sample/README.md", "Sample\n");
+    fs::create_dir(p.0.join("ws")).unwrap();
+    p.write("ws/Cargo.toml", "[workspace]\nmembers=['../sample']\n");
+    let edited = format!("{SAMPLE}workspace='../ws'\n");
+    for dir in ["ws", "sample"] {
+        p.edit_changes_scope("sample/Cargo.toml", &edited, || {
+            p.scope_in(dir, LINT_SAMPLE)
+        });
+    }
+    p.edit_changes_scope("sample/Cargo.toml", &edited, || {
+        p.scope_in(".", &["--lib", "--manifest-path", "sample/Cargo.toml"])
+    });
+    // README discovery follows the member outside the workspace directory.
+    p.presence_changes_scope("sample/README.md", || p.scope_in("ws", LINT_SAMPLE));
+}
+
+#[test]
+fn inherited_description_tracks_the_definition_and_the_opt_in() {
+    let root = "[workspace]\nmembers=['sample']\n[workspace.package]\n";
+    let p = Project::package(
+        "about-inherited",
+        "sample",
+        &format!("{root}{ABOUT}"),
+        &format!("{SAMPLE}description.workspace=true\n"),
+    );
+    p.write("sample/README.md", "Sample\n");
+    p.edit_changes_scope(
+        "Cargo.toml",
+        &format!("{root}description='other'\n"),
+        || p.sample_scope(),
+    );
+    p.edit_changes_scope("sample/Cargo.toml", SAMPLE, || p.sample_scope());
+}
+
+#[test]
+fn metadata_scope_does_not_depend_on_lint_flags() {
+    for (name, extra, suffix) in [
+        ("flag", "", &["--", "-Dclippy::cargo_common_metadata"][..]),
+        (
+            "manifest",
+            "[lints.clippy]\ncargo_common_metadata='deny'\n",
+            &[],
+        ),
+    ] {
+        let p = Project::package(
+            &format!("about-lint-{name}"),
+            "sample",
+            "[workspace]\nmembers=['sample']\n",
+            &format!("{SAMPLE}{ABOUT}{extra}"),
+        );
+        p.write("sample/README.md", "Sample\n");
+        p.edit_changes_scope("sample/Cargo.toml", &format!("{SAMPLE}{extra}"), || {
+            p.scope_in(".", &[LINT_SAMPLE, suffix].concat())
+        });
+    }
+}
+
+#[test]
+fn implicit_readme_presence_selects_scope_but_contents_do_not() {
+    for (name, dir) in [("member", "sample"), ("root", ".")] {
+        let p = Project::package(
+            &format!("readme-{name}"),
+            "sample",
+            "[workspace]\nmembers=['sample']\n",
+            &described("sample"),
+        );
+        if dir == "." {
+            fs::remove_dir_all(p.0.join("sample")).unwrap();
+            p.write("Cargo.toml", &format!("{SAMPLE}{ABOUT}[workspace]\n"));
+        }
+        let absent = p.sample_scope();
+        let mut seen = std::collections::BTreeSet::from([absent.clone()]);
+        for file in ["README.md", "README.txt", "README"] {
+            let path = format!("{dir}/{file}");
+            p.write(&path, "Sample\n");
+            let present = p.sample_scope();
+            assert!(seen.insert(present.clone()), "{path}");
+            p.write(&path, "Other words\n");
+            assert_eq!(present, p.sample_scope(), "{path}");
+            fs::remove_file(p.0.join(&path)).unwrap();
+            assert_eq!(absent, p.sample_scope(), "{path}");
+            p.write(&path, "Sample\n");
+            assert_eq!(present, p.sample_scope(), "{path}");
+            fs::remove_file(p.0.join(&path)).unwrap();
+        }
+        // Names that Cargo does not discover leave the selection warm.
+        p.write(&format!("{dir}/README.rst"), "Sample\n");
+        assert_eq!(absent, p.sample_scope());
+    }
+}
+
+#[test]
+fn readme_fallback_and_rename_select_distinct_scopes() {
+    let p = Project::package(
+        "readme-fallback",
+        "sample",
+        "[workspace]\nmembers=['sample']\n",
+        &described("sample"),
+    );
+    for file in ["README.md", "README.txt"] {
+        p.write(&format!("sample/{file}"), "Sample\n");
+    }
+    let both = p.sample_scope();
+    let hidden = p.0.join("sample/hidden");
+    let md = p.0.join("sample/README.md");
+    let txt = p.0.join("sample/README.txt");
+    let plain = p.0.join("sample/README");
+    fs::rename(&md, &hidden).unwrap();
+    let fallback = p.sample_scope();
+    assert_ne!(both, fallback);
+    fs::rename(&txt, &plain).unwrap();
+    let renamed = p.sample_scope();
+    assert!(renamed != fallback && renamed != both);
+    fs::rename(&plain, &txt).unwrap();
+    assert_eq!(fallback, p.sample_scope());
+    fs::rename(&hidden, &md).unwrap();
+    assert_eq!(both, p.sample_scope());
+}
+
+#[test]
+fn readme_declarations_are_tracked_with_presence() {
+    let p = Project::package(
+        "readme-declared",
+        "sample",
+        "[workspace]\nmembers=['sample']\n",
+        &described("sample"),
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for field in [
+        "",
+        "readme=false\n",
+        "readme=true\n",
+        "readme='README.md'\n",
+    ] {
+        p.write("sample/Cargo.toml", &format!("{SAMPLE}{ABOUT}{field}"));
+        let absent = p.sample_scope();
+        // Discovery state is always tracked. An explicit field can only
+        // cost an extra cold selection, never hide a changed answer.
+        p.write("sample/README.md", "Sample\n");
+        let present = p.sample_scope();
+        p.write("sample/README.md", "Other words\n");
+        assert_eq!(present, p.sample_scope(), "{field}");
+        fs::remove_file(p.0.join("sample/README.md")).unwrap();
+        assert_eq!(absent, p.sample_scope(), "{field}");
+        assert!(seen.insert(absent) && seen.insert(present), "{field}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn uncertain_readme_is_refused_before_output_or_execution() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let p = Project::package(
+        "readme-uncertain",
+        "sample",
+        "[workspace]\nmembers=['sample']\n",
+        &described("sample"),
+    );
+    let absent = p.sample_scope();
+    p.write("words", "Sample\n");
+    // Even a shadowed candidate must be known. The root counts as well.
+    for dir in ["sample", "."] {
+        for file in ["README.md", "README.txt", "README"] {
+            let path = p.0.join(dir).join(file);
+            for target in [p.0.join("words"), p.0.join("missing"), path.clone()] {
+                symlink(target, &path).unwrap();
+                p.refused("uncertain README");
+                fs::remove_file(&path).unwrap();
+            }
+            fs::create_dir(&path).unwrap();
+            p.refused("uncertain README");
+            fs::remove_dir(&path).unwrap();
+        }
+    }
+    assert_eq!(absent, p.sample_scope());
+    // Presence does not require permission to read the contents.
+    p.write("sample/README.md", "Sample\n");
+    let present = p.sample_scope();
+    let readme = p.0.join("sample/README.md");
+    fs::set_permissions(&readme, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(present, p.sample_scope());
+}
+
+// Cargo takes the first README that exists. The later names are tracked all
+// the same, so a shadowed one can cost a cold selection but never hides.
+#[cfg(unix)]
+#[test]
+fn shadowed_readme_candidates_select_or_refuse() {
+    use std::os::unix::fs::symlink;
+    let p = Project::package(
+        "readme-shadowed",
+        "sample",
+        "[workspace]\nmembers=['sample']\n",
+        &described("sample"),
+    );
+    p.write("sample/README.md", "Sample\n");
+    let only = p.sample_scope();
+    for file in ["README.txt", "README"] {
+        let path = p.0.join("sample").join(file);
+        p.write(&format!("sample/{file}"), "Other\n");
+        assert_ne!(only, p.sample_scope(), "{file}");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(only, p.sample_scope(), "{file}");
+        for target in ["README.md", "missing"] {
+            symlink(target, &path).unwrap();
+            p.refused("uncertain README");
+            fs::remove_file(&path).unwrap();
+        }
+        fs::create_dir(&path).unwrap();
+        p.refused("uncertain README");
+        fs::remove_dir(&path).unwrap();
+        assert_eq!(only, p.sample_scope(), "{file}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn uncertain_members_are_refused_instead_of_dropped() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let client = "[package]\nname='client'\nversion='0.1.0'\n[workspace]\n[dependencies]\nsample={path='crates/sample'}\n";
+    for (name, root) in [
+        ("listed", "[workspace]\nmembers=['crates/sample']\n"),
+        ("glob", "[workspace]\nmembers=['crates/*']\n"),
+        ("deep", "[workspace]\nmembers=['crates/**/sample']\n"),
+        ("dependency", client),
+    ] {
+        let p = Project::package(&format!("uncertain-{name}"), "crates/sample", root, SAMPLE);
+        let initial = p.sample_scope();
+        let file = p.0.join("crates/sample/Cargo.toml");
+
+        p.write("crates/sample/Cargo.toml", "[package\n");
+        p.refused("could not parse");
+
+        fs::remove_file(&file).unwrap();
+        symlink("missing", &file).unwrap();
+        p.refused("uncertain manifest");
+
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        p.refused("uncertain manifest");
+        fs::remove_dir(&file).unwrap();
+
+        // Cargo stops on a selected directory that has no manifest.
+        p.refused("missing manifest");
+        p.write("crates/sample/Cargo.toml", SAMPLE);
+        assert_eq!(initial, p.sample_scope());
+
+        // A directory that nothing selects is an ordinary nonmember.
+        fs::create_dir(p.0.join("crates/sample/notes")).unwrap();
+        assert_eq!(initial, p.sample_scope());
+
+        for dir in ["crates/sample", "crates"] {
+            let path = p.0.join(dir);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            // A privileged test runner can still search this directory.
+            let enforced = fs::metadata(path.join(".")).is_err();
+            let out = p
+                .command()
+                .arg("--plan")
+                .args(LINT_SAMPLE)
+                .output()
+                .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let text = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(if enforced { 2 } else { 0 }));
+            assert_eq!(text.contains("could not inspect"), enforced, "{text}");
+        }
+        assert_eq!(initial, p.sample_scope());
+    }
+}
+
+// A link without a target is neither a missing package nor a present one.
+#[cfg(unix)]
+#[test]
+fn dangling_member_link_is_never_taken_for_an_absence() {
+    use std::os::unix::fs::symlink;
+    let client = "[package]\nname='client'\nversion='0.1.0'\n[workspace]\n[dependencies]\nsample={path='crates/sample'}\ngone={path='crates/gone'}\n";
+    for (name, root, refusal) in [
+        (
+            "listed",
+            "[workspace]\nmembers=['crates/sample','crates/gone']\n",
+            None,
+        ),
+        ("dependency", client, Some("uncertain member")),
+    ] {
+        let p = Project::package(&format!("dangling-{name}"), "crates/sample", root, SAMPLE);
+        let initial = p.sample_scope();
+        let link = p.0.join("crates/gone");
+        symlink("missing", &link).unwrap();
+        match refusal {
+            Some(reason) => p.refused(reason),
+            // Cargo drops a listed entry that exists without being a
+            // directory, which is a different answer than a missing one.
+            None => assert_ne!(initial, p.sample_scope()),
+        }
+        fs::remove_file(&link).unwrap();
+        assert_eq!(initial, p.sample_scope());
+    }
+}
+
+#[test]
+fn malformed_manifests_outside_the_workspace_do_not_block_clippy() {
+    let p = Project::package(
+        "malformed-outside",
+        "ws/sample",
+        "[package\n",
+        &described("sample"),
+    );
+    let blocked = |dir: &str| {
+        let out = Project::checked(
+            p.command()
+                .current_dir(p.0.join(dir))
+                .arg("--plan")
+                .args(LINT_SAMPLE),
+            2,
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("could not parse"));
+    };
+    // The manifest of the invocation itself has to parse.
+    blocked(".");
+    // The same manifest is above the governing root, whatever that excludes.
+    for exclude in ["", "exclude=[]\n", "exclude=['fixtures/broken']\n"] {
+        p.write(
+            "ws/Cargo.toml",
+            &format!("[workspace]\nmembers=['sample']\n{exclude}"),
+        );
+        for dir in ["ws", "ws/sample"] {
+            p.edit_changes_scope("ws/sample/Cargo.toml", SAMPLE, || {
+                p.scope_in(dir, LINT_SAMPLE)
+            });
+        }
+        // It is also unrelated to an explicit manifest elsewhere.
+        p.scope_in(".", &["--lib", "--manifest-path", "ws/sample/Cargo.toml"]);
+    }
+    // Cargo loads a broken member unless its own workspace excludes it.
+    fs::create_dir_all(p.0.join("ws/fixtures/broken")).unwrap();
+    p.write("ws/fixtures/broken/Cargo.toml", "[package\n");
+    let root = "[workspace]\nmembers=['sample','fixtures/*']\n";
+    p.write("ws/Cargo.toml", root);
+    blocked("ws");
+    p.write("ws/Cargo.toml", &format!("{root}exclude=[]\n"));
+    blocked("ws");
+    p.write(
+        "ws/Cargo.toml",
+        &format!("{root}exclude=['fixtures/broken']\n"),
+    );
+    p.edit_changes_scope("ws/sample/Cargo.toml", SAMPLE, || {
+        p.scope_in("ws", LINT_SAMPLE)
+    });
+    p.untouched();
+}
+
+// Cargo looks for the workspace of a dependency outside the root by walking
+// up from it, and a package on the way can name the root.
+#[test]
+fn outside_dependency_joins_the_workspace_through_its_parent() {
+    let p = Project::bare("parent-pointer");
+    fs::create_dir(p.0.join("ws")).unwrap();
+    p.write("ws/Cargo.toml", "[workspace]\nmembers=['../client']\n");
+    let client = described("client");
+    p.member(
+        "client",
+        &format!("{client}workspace='../ws'\n[dependencies]\nsample={{path='sample'}}\n"),
+    );
+    p.write("client/README.md", "Client\n");
+    p.member("client/sample", &described("sample"));
+    p.write("client/sample/README.md", "Sample\n");
+    for dir in ["ws", "client/sample"] {
+        let key = || p.scope_in(dir, LINT_SAMPLE);
+        p.edit_changes_scope("client/sample/Cargo.toml", SAMPLE, key);
+        p.presence_changes_scope("client/sample/README.md", key);
+    }
+}
+
+// Cargo cancels `..` in package.workspace before it follows any link.
+#[cfg(unix)]
+#[test]
+fn declared_workspace_is_normalized_before_links_are_followed() {
+    let p = Project::bare("lexical-pointer");
+    for dir in ["ws", "decoy/sub", "decoy/ws"] {
+        fs::create_dir_all(p.0.join(dir)).unwrap();
+    }
+    std::os::unix::fs::symlink("decoy/sub", p.0.join("alias")).unwrap();
+    p.write(
+        "ws/Cargo.toml",
+        "[workspace]\nmembers=['../sample','other']\n",
+    );
+    p.member("ws/other", &described("other"));
+    p.write("ws/other/README.md", "Other\n");
+    p.member(
+        "sample",
+        &format!("{SAMPLE}workspace='../alias/../ws'\n{ABOUT}"),
+    );
+    p.write("sample/README.md", "Sample\n");
+    // Following the link first would load this directory instead.
+    p.write("decoy/ws/Cargo.toml", "[workspace\n");
+    let key = || p.scope_in("sample", LINT_SAMPLE);
+    p.edit_changes_scope("ws/other/Cargo.toml", &named("other"), key);
+    p.presence_changes_scope("ws/other/README.md", key);
+    let settled = key();
+    p.write(
+        "decoy/ws/Cargo.toml",
+        "[workspace]\nmembers=['../sample']\n",
+    );
+    assert_eq!(settled, key());
+}
+
+// Cargo uses the path as written when a member glob matches nothing.
+#[test]
+fn unmatched_member_glob_falls_back_to_the_written_path() {
+    let p = Project::package(
+        "glob-fallback",
+        "sample",
+        "[workspace]\nmembers=['missing*/../sample']\n",
+        &described("sample"),
+    );
+    p.write("sample/README.md", "Sample\n");
+    p.edit_changes_scope("sample/Cargo.toml", SAMPLE, || p.sample_scope());
+    p.presence_changes_scope("sample/README.md", || p.sample_scope());
+    assert!(!p.0.join("missing").exists());
+}
+
+// A leading-dot wildcard also matches `.` and `..`, and a class or a wildcard
+// in the root's own path matches other directories. Those are left to Cargo.
+#[test]
+fn ambiguous_member_globs_are_refused() {
+    let reason = "unsupported workspace member glob";
+    for (name, member) in [
+        ("dot", ".*/sample"),
+        ("hidden", "crates/.?"),
+        ("class", "crates/lib[ab]"),
+        ("partial", "crates**/sample"),
+    ] {
+        let root = format!("[workspace]\nmembers=['sample','{member}']\n");
+        let p = Project::package(&format!("glob-{name}"), "sample", &root, SAMPLE);
+        p.refused(reason);
+        // The same characters are ordinary in an exclusion.
+        p.write(
+            "Cargo.toml",
+            &format!("[workspace]\nmembers=['sample']\nexclude=['{member}']\n"),
+        );
+        p.sample_scope();
+    }
+    for odd in ["odd[1]", "odd*", "odd?"] {
+        let p = Project::bare("glob-root");
+        p.member(&format!("{odd}/sample"), SAMPLE);
+        p.write(
+            &format!("{odd}/Cargo.toml"),
+            "[workspace]\nmembers=['sample']\n",
+        );
+        p.refused_in(odd, reason);
+        // Cargo only globs the members that a root lists.
+        p.write(
+            &format!("{odd}/Cargo.toml"),
+            &format!("{}[workspace]\n", named("client")),
+        );
+        p.scope_in(odd, &["--no-deps", "--lib"]);
+    }
+}
+
+// Two links to one directory are two routes. Cargo excludes one by its path
+// and still finds the member behind the other, with that route's neighbors.
+#[cfg(unix)]
+#[test]
+fn every_linked_route_of_a_member_glob_is_kept() {
+    let p = Project::bare("glob-routes");
+    p.write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['groups/*/crates/*']\nexclude=['groups/a']\n",
+    );
+    let lib = described("lib");
+    p.member(
+        "store/lib",
+        &format!("{lib}[dependencies]\nsample={{path='../../sample'}}\n"),
+    );
+    p.write("store/lib/README.md", "Lib\n");
+    for group in ["a", "b"] {
+        let dir = p.0.join("groups").join(group);
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("../../store", dir.join("crates")).unwrap();
+    }
+    p.member("groups/b/sample", &described("sample"));
+    p.write("groups/b/sample/README.md", "Sample\n");
+    p.edit_changes_scope("groups/b/sample/Cargo.toml", SAMPLE, || p.sample_scope());
+    p.presence_changes_scope("groups/b/sample/README.md", || p.sample_scope());
+}
+
+// Cargo lists members in expansion order, and one Clippy lint reads only the
+// first package. A file behind the link is matched, is not a package, and so
+// moves zeta from the front to the back without any manifest changing.
+#[cfg(unix)]
+#[test]
+fn member_order_selects_the_scope() {
+    let p = Project::bare("member-order");
+    fs::create_dir_all(p.0.join("outer/sub")).unwrap();
+    std::os::unix::fs::symlink("outer/sub", p.0.join("link")).unwrap();
+    p.write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['link/../zeta','alpha','zeta']\n",
+    );
+    for name in ["alpha", "zeta"] {
+        p.member(name, &described(name));
+        p.write(&format!("{name}/README.md"), "Words\n");
+    }
+    let key = || p.scope_in(".", &["--no-deps", "--workspace"]);
+    let first = key();
+    p.write("outer/zeta", "");
+    let last = key();
+    assert_ne!(first, last);
+    assert_eq!(last, key());
+    fs::remove_file(p.0.join("outer/zeta")).unwrap();
+    assert_eq!(first, key());
+}
+
+#[test]
+fn listed_member_overrides_its_own_exclusion() {
+    let p = Project::package(
+        "exclude-listed",
+        "sample",
+        "[workspace]\nmembers=['sample']\nexclude=['sample']\n",
+        &described("sample"),
+    );
+    p.write("sample/README.md", "Sample\n");
+    p.edit_changes_scope("sample/Cargo.toml", SAMPLE, || p.sample_scope());
+    p.presence_changes_scope("sample/README.md", || p.sample_scope());
+}
+
+// Cargo never opens an excluded directory, so nothing in it can refuse.
+#[cfg(unix)]
+#[test]
+fn excluded_directories_are_never_inspected() {
+    use std::os::unix::fs::symlink;
+    let p = Project::package(
+        "exclude-glob",
+        "crates/sample",
+        "[workspace]\nmembers=['crates/*']\nexclude=['crates/skip']\n",
+        &described("sample"),
+    );
+    p.member("crates/skip", &described("skip"));
+    let initial = p.sample_scope();
+    symlink("src/lib.rs", p.0.join("crates/skip/README.md")).unwrap();
+    assert_eq!(initial, p.sample_scope());
+    p.write("crates/skip/Cargo.toml", "[package\n");
+    assert_eq!(initial, p.sample_scope());
+    // The same link in a member is an unknown answer.
+    symlink("src/lib.rs", p.0.join("crates/sample/README.md")).unwrap();
+    p.refused("uncertain README");
+}
+
+// Clippy reads the whole resolution. The lock file pins it, and the local
+// packages outside the workspace contribute their dependency kinds.
+#[test]
+fn lock_file_and_outside_packages_select_the_scope() {
+    let p = Project::bare("resolution");
+    fs::create_dir(p.0.join("ws")).unwrap();
+    let root = "[workspace]\nmembers=['sample']\n";
+    p.write("ws/Cargo.toml", root);
+    let sample = described("sample");
+    p.member(
+        "ws/sample",
+        &format!("{sample}[dependencies]\next={{path='../../ext'}}\n"),
+    );
+    p.write("ws/sample/README.md", "Sample\n");
+    let (ext, leaf, fixed) = (described("ext"), described("leaf"), described("fixed"));
+    let built = format!("{ext}[build-dependencies]\nleaf={{path='../leaf'}}\n");
+    p.member("ext", &built);
+    p.member("leaf", &leaf);
+    p.member("fixed", &fixed);
+    p.member("spare", &described("spare"));
+    let key = || p.scope_in("ws", LINT_SAMPLE);
+
+    let unlocked = key();
+    p.write("ws/Cargo.lock", "version = 4\n");
+    assert_ne!(unlocked, key());
+    p.edit_changes_scope(
+        "ws/Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        key,
+    );
+
+    // Neither edit changes the lock file or any member.
+    p.edit_changes_scope(
+        "ext/Cargo.toml",
+        &built.replace("[build-dependencies]", "[dependencies]"),
+        key,
+    );
+    p.edit_changes_scope(
+        "leaf/Cargo.toml",
+        &format!("{leaf}[features]\nextra=[]\n"),
+        key,
+    );
+
+    // Such a package is not linted, and one that nothing names is not read.
+    let settled = key();
+    p.write("ext/README.md", "Ext\n");
+    p.write("ext/clippy.toml", "too-many-arguments-threshold=3\n");
+    p.write("spare/Cargo.toml", "[package\n");
+    assert_eq!(settled, key());
+
+    for section in [
+        "[patch.crates-io]\nfixed={path='../fixed'}\n",
+        "[replace]\n'fixed:0.1.0'={path='../fixed'}\n",
+    ] {
+        p.write("ws/Cargo.toml", &format!("{root}{section}"));
+        assert_ne!(settled, key());
+        p.edit_changes_scope(
+            "fixed/Cargo.toml",
+            &format!("{fixed}[features]\nextra=[]\n"),
+            key,
+        );
+    }
+    // Cargo cannot resolve through a manifest that does not parse.
+    p.write("fixed/Cargo.toml", "[package\n");
+    p.refused_in("ws", "could not parse");
+}
+
+// Cargo does not search for a workspace above its own home directory.
+#[test]
+fn cargo_home_bounds_the_workspace_search() {
+    let p = Project::bare("home-boundary");
+    let root = "[workspace]\nmembers=['home/sample','other']\n";
+    p.write("Cargo.toml", root);
+    p.member("home/sample", &described("sample"));
+    p.member("other", &described("other"));
+    let plan = |home: &str, code: i32| {
+        let mut cmd = p.command();
+        cmd.current_dir(p.0.join("home/sample"))
+            .env("CARGO", p.0.join("unreachable"))
+            .env("CARGO_HOME", p.0.join(home))
+            .arg("--plan")
+            .args(LINT_SAMPLE);
+        let out = Project::checked(&mut cmd, code);
+        p.untouched();
+        let text = if code == 0 { out.stdout } else { out.stderr };
+        String::from_utf8(text).unwrap()
+    };
+    let key = |home: &str| {
+        let plan: Value = serde_json::from_str(&plan(home, 0)).unwrap();
+        plan["cache_scope"].as_str().unwrap().to_owned()
+    };
+    // With the home in between, the package stands alone.
+    let (alone, joined) = (key("home"), key("cargo"));
+    assert_ne!(alone, joined);
+    assert_ne!(joined, key("elsewhere"));
+    p.write("other/README.md", "Other\n");
+    assert_eq!(alone, key("home"));
+    assert_ne!(joined, key("cargo"));
+    // Cargo then never reads the manifest above the home either.
+    p.write("Cargo.toml", "[workspace\n");
+    key("home");
+    assert!(plan("cargo", 2).contains("could not parse"));
+    // The default home is bound the same way.
+    p.write("Cargo.toml", root);
+    let fallback = |home: &str| {
+        let mut cmd = p.command();
+        cmd.current_dir(p.0.join("home/sample"))
+            .env_remove("CARGO_HOME")
+            .env("HOME", p.0.join(home))
+            .arg("--plan")
+            .args(LINT_SAMPLE);
+        let out = Project::checked(&mut cmd, 0);
+        let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+        plan["cache_scope"].clone()
+    };
+    assert_ne!(fallback("one"), fallback("two"));
+}
+
+// Cargo runs Clippy in the resolved directory of a member outside the root.
+// Clippy's own Cargo starts there and finds the workspace behind the link.
+// A member below the root runs in the root, so the parent of a link target
+// inside the workspace is never read.
+#[cfg(unix)]
+#[test]
+fn linked_member_brings_the_workspace_behind_the_link() {
+    let p = Project::bare("linked-workspace");
+    for dir in ["a/ws", "b/ws", "ws", "store"] {
+        fs::create_dir_all(p.0.join(dir)).unwrap();
+    }
+    p.write("ws/Cargo.toml", "[workspace]\nmembers=['app']\n");
+    p.member("store/app", &described("app"));
+    p.write("store/app/README.md", "App\n");
+    p.write("store/Cargo.toml", "[package\n");
+    std::os::unix::fs::symlink("../store/app", p.0.join("ws/app")).unwrap();
+    let inner = || p.scope_in("ws", &["--no-deps", "-p", "app", "--lib"]);
+    p.presence_changes_scope("store/app/README.md", inner);
+    p.edit_changes_scope("store/app/Cargo.toml", &named("app"), inner);
+    let settled = inner();
+    p.write("store/Cargo.toml", "[workspace]\nmembers=['app']\n");
+    assert_eq!(settled, inner());
+    p.write("a/ws/Cargo.toml", "[workspace]\nmembers=['../app']\n");
+    p.write(
+        "b/ws/Cargo.toml",
+        "[workspace]\nmembers=['../app','other']\n",
+    );
+    p.member("b/app", &format!("{}workspace='../ws'\n", described("app")));
+    p.write("b/app/README.md", "App\n");
+    p.member("b/ws/other", &described("other"));
+    p.write("b/ws/other/README.md", "Other\n");
+    std::os::unix::fs::symlink("../b/app", p.0.join("a/app")).unwrap();
+    let key = || p.scope_in("a/ws", &["--no-deps", "-p", "app", "--lib"]);
+    p.presence_changes_scope("b/ws/other/README.md", key);
+    p.edit_changes_scope("b/ws/other/Cargo.toml", &named("other"), key);
+    p.edit_changes_scope(
+        "b/app/Cargo.toml",
+        &format!("{}workspace='../ws'\n", named("app")),
+        key,
+    );
+}
+
+// A target-specific flag variable used to make the settings ask the compiler
+// for its host. Nothing that plans or refuses may start a compiler.
+#[cfg(unix)]
+#[test]
+fn planning_and_refusal_never_start_the_compiler() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("no-probe");
+    let sentinel = p.0.join("compiler-sentinel");
+    p.write(
+        "compiler-sentinel",
+        "#!/bin/sh\nprintf x >> \"${0%/*}/probed\"\nexit 1\n",
+    );
+    fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o700)).unwrap();
+    for (args, code) in [
+        (&["--plan", "--lib"][..], 0),
+        (&["--print", "--lib"], 0),
+        (&["--plan", "--lib", "--", "@private-policy"], 2),
+        (&["--print", "--lib", "--", "@private-policy"], 2),
+        (&["--lib", "--", "@private-policy"], 2),
+    ] {
+        for key in ["RUSTC", "CARGO_BUILD_RUSTC"] {
+            let mut cmd = p.command();
+            cmd.args(args)
+                .env("CARGO", p.0.join("unreachable"))
+                .env(key, &sentinel)
+                .env(
+                    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+                    "--cfg=probe",
+                )
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env_remove("CARGO_BUILD_RUSTFLAGS");
+            Project::checked(&mut cmd, code);
+        }
+    }
+    assert!(!p.0.join("probed").exists());
+    assert!(!p.0.join("seed").exists());
+}
+
+// Cargo verifies a packaged crate under target/package and keeps it apart
+// from the workspace that it was packaged from.
+#[test]
+fn packaging_directory_bounds_the_workspace_search() {
+    let p = Project::bare("package-boundary");
+    p.write("Cargo.toml", "[workspace\n");
+    for dir in ["target/package/sample", "build/package/sample"] {
+        p.member(dir, &described("sample"));
+    }
+    let plan = |dir: &str, code: i32| {
+        let mut cmd = p.command();
+        cmd.current_dir(p.0.join(dir))
+            .env("CARGO", p.0.join("unreachable"))
+            .arg("--plan")
+            .args(LINT_SAMPLE);
+        String::from_utf8(Project::checked(&mut cmd, code).stderr).unwrap()
+    };
+    plan("target/package/sample", 0);
+    assert!(plan("build/package/sample", 2).contains("could not parse"));
+    assert!(!p.0.join("seed").exists());
+}
+
+// Cargo's own test suite cuts every upward search short with this variable.
+#[test]
+fn cargo_test_root_is_left_to_cargo() {
+    let p = Project::new("test-root");
+    let out = Project::checked(
+        p.command()
+            .env("__CARGO_TEST_ROOT", &p.0)
+            .args(["--plan", "--lib"]),
+        2,
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported __CARGO_TEST_ROOT"));
+    assert!(out.stdout.is_empty());
+}
+
+// Cargo's glob keeps a `.` component that lexical normalization drops, and
+// it follows a link back to an ancestor without end. Both are left to Cargo.
+#[cfg(unix)]
+#[test]
+fn dotted_and_cyclic_member_globs_are_refused() {
+    let p = Project::package(
+        "glob-dotted",
+        "sample",
+        "[workspace]\nmembers=['sample','g/**/./tag/../../pkg']\n",
+        SAMPLE,
+    );
+    fs::create_dir_all(p.0.join("g/inner/tag")).unwrap();
+    p.refused("unsupported workspace member glob");
+    p.write("Cargo.toml", "[workspace]\nmembers=['sample','g/**/pkg']\n");
+    let initial = p.sample_scope();
+    let link = p.0.join("g/inner/back");
+    std::os::unix::fs::symlink("..", &link).unwrap();
+    p.refused("recursive symlink cycle in workspace members");
+    fs::remove_file(&link).unwrap();
+    assert_eq!(initial, p.sample_scope());
+}
+
+// A package without a workspace is Cargo's only member. Its local
+// dependencies resolve as outside packages, without their dev-dependencies.
+#[cfg(unix)]
+#[test]
+fn standalone_path_dependencies_are_outside_packages() {
+    let p = Project::bare("standalone-deps");
+    let sample = format!(
+        "{}[dependencies]\next={{path='ext'}}\n",
+        described("sample")
+    );
+    p.member("sample", &sample);
+    p.write("sample/README.md", "Sample\n");
+    let ext = format!(
+        "{}[dev-dependencies]\nbroken={{path='broken'}}\n",
+        named("ext")
+    );
+    p.member("sample/ext", &ext);
+    fs::create_dir(p.0.join("sample/ext/broken")).unwrap();
+    p.write("sample/ext/broken/Cargo.toml", "[package\n");
+    // A member would refuse this README. An outside package has none.
+    std::os::unix::fs::symlink("Cargo.toml", p.0.join("sample/ext/README.md")).unwrap();
+    let key = || p.scope_in("sample", LINT_SAMPLE);
+    let edited = format!("{ext}[features]\nextra=[]\n");
+    p.edit_changes_scope("sample/ext/Cargo.toml", &edited, key);
+    p.presence_changes_scope("sample/README.md", key);
+    // A development dependency of a member is still resolved.
+    p.write(
+        "sample/Cargo.toml",
+        &format!("{sample}[dev-dependencies]\nbroken={{path='ext/broken'}}\n"),
+    );
+    p.refused_in("sample", "could not parse");
+}
+
+// Cargo asks an outside dependency for its workspace from the lexical path.
+// A link into the workspace directory does not make the target a member.
+#[cfg(unix)]
+#[test]
+fn outside_dependency_link_into_the_workspace_stays_outside() {
+    let p = Project::bare("outside-link");
+    fs::create_dir(p.0.join("ws")).unwrap();
+    p.write("ws/Cargo.toml", "[workspace]\nmembers=['sample']\n");
+    let sample = described("sample");
+    p.member(
+        "ws/sample",
+        &format!("{sample}[dependencies]\ninner={{path='../../link'}}\n"),
+    );
+    p.write("ws/sample/README.md", "Sample\n");
+    p.member("ws/inner", &named("inner"));
+    std::os::unix::fs::symlink("Cargo.toml", p.0.join("ws/inner/README.md")).unwrap();
+    std::os::unix::fs::symlink("ws/inner", p.0.join("link")).unwrap();
+    let key = || p.scope_in("ws", LINT_SAMPLE);
+    let edited = format!("{}[features]\nextra=[]\n", named("inner"));
+    p.edit_changes_scope("ws/inner/Cargo.toml", &edited, key);
+    p.presence_changes_scope("ws/sample/README.md", key);
+}
+
+// Cargo configuration can replace local package sources. Those are not
+// part of the policy key, so a warm target is never reused for them.
+#[test]
+fn cargo_config_package_overrides_are_refused() {
+    let p = Project::package(
+        "config-overrides",
+        "sample",
+        "[workspace]\nmembers=['sample']\n",
+        SAMPLE,
+    );
+    fs::create_dir(p.0.join(".cargo")).unwrap();
+    let initial = p.sample_scope();
+    for config in [
+        "[patch.crates-io]\nfixed={path='fixed'}\n",
+        "paths=['fixed']\n",
+    ] {
+        p.write(".cargo/config.toml", config);
+        p.refused("Cargo configuration [patch] or paths");
+        fs::remove_file(p.0.join(".cargo/config.toml")).unwrap();
+        assert_eq!(initial, p.sample_scope());
+    }
+}
+
+// Cargo expands default-members with the member globs. They select the
+// packages of an invocation without package selectors.
+#[test]
+fn default_member_expansion_selects_the_scope() {
+    let p = Project::bare("default-members");
+    let root = "[workspace]\nmembers=['crates/a','crates/b']\n";
+    p.write(
+        "Cargo.toml",
+        &format!("{root}default-members=['crates/*']\n"),
+    );
+    for name in ["a", "b"] {
+        p.member(&format!("crates/{name}"), &described(name));
+    }
+    let key = || p.scope_in(".", &["--no-deps", "--lib"]);
+    let initial = key();
+    fs::create_dir(p.0.join("crates/c")).unwrap();
+    let wider = key();
+    assert_ne!(initial, wider);
+    assert_eq!(wider, key());
+    fs::remove_dir(p.0.join("crates/c")).unwrap();
+    assert_eq!(initial, key());
+    p.write(
+        "Cargo.toml",
+        &format!("{root}default-members=['crates/[ab]']\n"),
+    );
+    p.refused("unsupported workspace member glob");
+}
+
+// Clippy's nested Cargo can run in another directory than the invocation.
+#[test]
+fn relative_cargo_home_is_refused() {
+    let p = Project::new("relative-home");
+    for mode in ["--plan", "--print", "--locked"] {
+        let out = Project::checked(
+            p.command()
+                .env("CARGO", p.0.join("unreachable"))
+                .env("CARGO_HOME", "cargo")
+                .args([mode, "--lib"]),
+            2,
+        );
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains("relative CARGO_HOME"), "{mode}: {text}");
+        assert!(out.stdout.is_empty());
+    }
+    p.plan(&["--lib"]);
+    for path in ["seed", "cargo"] {
+        assert!(!p.0.join(path).exists(), "{path}");
+    }
 }

@@ -273,6 +273,18 @@ fn selection(
             hash.update(data);
         }
     }
+    // Cargo ends its upward search for a workspace at its home directory,
+    // so the same tree can resolve differently under another home.
+    let home = settings::cargo_home(cwd);
+    let place = home
+        .as_ref()
+        .map(|path| path.as_os_str().as_encoded_bytes());
+    for part in [Some(b"blink-cargo-home-v1".as_slice()), place] {
+        let data = part.unwrap_or_default();
+        hash.update([part.is_some() as u8]);
+        hash.update((data.len() as u64).to_le_bytes());
+        hash.update(data);
+    }
     policy::wrapper_files(&mut hash, cwd, settings)?;
     policy::record(
         &mut hash,
@@ -280,6 +292,7 @@ fn selection(
         invoked.as_deref(),
         resolved.as_deref(),
         &settings.clippy_configs,
+        home.as_deref(),
     )?;
     if let Some(invoked) = resolved.filter(|path| path != &file) {
         hash.update(fs::read(invoked).map_err(|e| format!("cannot read member manifest: {e}"))?);
@@ -363,7 +376,7 @@ pub fn run(mut c: Cli, cwd: &Path, root: &Path) -> Result<ExitCode, String> {
             .append(&mut overlay);
         args.splice(1..1, overlay);
     }
-    let mut s = Settings::read(cwd, &c.tail);
+    let mut s = Settings::read_lint(cwd, &c.tail);
     // A compiler response file can change while its argument stays equal.
     // Do not read its contents, print its path, or reuse a target for it.
     if s.lint_response
@@ -376,6 +389,19 @@ pub fn run(mut c: Cli, cwd: &Path, root: &Path) -> Result<ExitCode, String> {
         })
     {
         return Err("compiler response files need cargo clippy with a fresh target".into());
+    }
+    // Local package sources from Cargo configuration are not in the key.
+    if s.lint_config_override {
+        return Err(
+            "Cargo configuration [patch] or paths needs cargo clippy with a fresh target".into(),
+        );
+    }
+    // Clippy's nested Cargo can run in another directory, where a relative
+    // home would name another location than the one in the key.
+    if env::var_os("CARGO_HOME")
+        .is_some_and(|home| !home.is_empty() && Path::new(&home).is_relative())
+    {
+        return Err("relative CARGO_HOME needs cargo clippy with a fresh target".into());
     }
     // An explicit job ceiling can resolve the scheduling question below.
     // It cannot make an uninspected Cargo include safe for lint reuse.

@@ -37,6 +37,8 @@ pub struct Settings {
     pub(crate) target_list: Vec<String>,
     pub(crate) lint_response: bool,
     pub(crate) lint_child_path: bool,
+    // Cargo configuration that replaces local package sources.
+    pub(crate) lint_config_override: bool,
     pub(crate) clippy_configs: Vec<(PathBuf, toml::Value)>,
     pub(crate) lint_overrides: Vec<(PathBuf, &'static str, toml::Value)>,
     pub custom_link: bool,
@@ -131,6 +133,14 @@ fn host_key() -> Option<String> {
         .find_map(|line| line.strip_prefix("host: ").map(target_key))
 }
 
+// Cargo's own rule. A relative CARGO_HOME is resolved from the invocation.
+pub(crate) fn cargo_home(cwd: &Path) -> Option<PathBuf> {
+    let set = |key| env::var_os(key).filter(|value| !value.is_empty());
+    set("CARGO_HOME")
+        .map(|path| cwd.join(path))
+        .or_else(|| set("HOME").map(|path| PathBuf::from(path).join(".cargo")))
+}
+
 impl Settings {
     pub fn inspect_release(&mut self, root: &Path) {
         // Leave build overrides and per-dependency choices with the workspace.
@@ -203,6 +213,8 @@ impl Settings {
             });
         // An included file may set an unseen low job cap or a custom linker.
         self.unknown |= t.contains_key("include");
+        // Patches and path overrides change which local packages resolve.
+        self.lint_config_override |= t.contains_key("patch") || t.contains_key("paths");
         if let Some(b) = t.get("build").and_then(|v| v.as_table()) {
             self.flags(b, true);
             self.custom_build_dir |= b.contains_key("build-dir");
@@ -378,14 +390,22 @@ impl Settings {
     }
 
     pub fn read(cwd: &Path, tail: &[OsString]) -> Self {
+        let mut s = Self::configured(cwd, tail);
+        s.env_flags();
+        s
+    }
+
+    // Clippy does not link, so it needs none of the linker and release
+    // findings. Leaving them out keeps planning from starting a compiler.
+    pub(crate) fn read_lint(cwd: &Path, tail: &[OsString]) -> Self {
+        Self::configured(cwd, tail)
+    }
+
+    fn configured(cwd: &Path, tail: &[OsString]) -> Self {
         let mut s = Self::default();
-        let cargo_home = env::var_os("CARGO_HOME")
-            .filter(|s| !s.is_empty())
-            .map(|p| cwd.join(p))
-            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".cargo")));
         let dirs: Vec<_> = cwd.ancestors().map(|d| d.join(".cargo")).collect();
         // A Cargo home on the workspace search path has its local precedence.
-        if let Some(home) = cargo_home.filter(|home| !dirs.contains(home)) {
+        if let Some(home) = cargo_home(cwd).filter(|home| !dirs.contains(home)) {
             s.dir(&home);
         }
         for dir in dirs.iter().rev() {
@@ -451,7 +471,6 @@ impl Settings {
             s.target = cli_targets.first().cloned();
             s.target_list = cli_targets;
         }
-        s.env_flags();
         s
     }
 }
