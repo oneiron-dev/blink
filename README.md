@@ -6,39 +6,67 @@
   </picture>
 </p>
 
-**Blink** (`cargo-blink`) is a subcommand for Cargo, Rust’s standard build tool.
-It can focus a check on the package you edited, tune development builds and
-show you which steps held up a slow build.
+**Blink** (`cargo-blink`) is a subcommand for Cargo, Rust’s build tool.
+Point it at a file you edited to check just its package. Blink can also tune
+development builds and show you which steps held up a slow build.
 
 [Install](#install-from-source) · [Try it](#try-it-in-a-rust-project) · [Find slow build steps](#see-where-build-time-goes)
+
+## Make the grass bend
+
+Imagine you’re building the coast in the banner as a Rust app. Gustling races
+past the butterfly, but the grass barely moves.
+
+<img src="docs/assets/coast-workspace.svg" width="100%" alt="Three packages share a workspace. Gustling represents wind, which sets the angle. The easel represents scene, the app that calls both libraries. The palette represents paint, which draws the grass.">
+
+The app, `scene`, asks `wind` how far the grass should bend. It passes that
+angle to `paint`, which draws each blade. All three packages share a workspace.
 
 <a name="focus-a-check"></a>
 
 ## Plain Cargo vs. Blink
 
-Say your app, `scene`, draws a landscape using two libraries, `wind` and `paint`.
-You’ve already checked the workspace. Now you edit `wind/src/lib.rs` to change
-how the grass moves. What gets checked again?
+You’ve already checked the workspace. You edit `wind/src/lib.rs` so `wind()`
+returns a bigger angle. What gets checked again?
 
 <img src="docs/assets/cargo-vs-blink.svg" width="100%" alt="After an edit to wind, a Cargo workspace check rechecks wind and scene and reuses paint. Blink focus rechecks only wind.">
 
-**With plain Cargo**, `cargo check --workspace` rechecks `wind` and `scene`
-because `scene` calls the code you changed. Cargo reuses the result for `paint`.
+**With plain Cargo**, `cargo check --workspace` rechecks `wind` and its caller,
+`scene`. Cargo reuses the result for `paint` because it hasn’t changed.
 
-**With Blink**, run `cargo blink focus wind/src/lib.rs`. Blink finds the package
-that owns the file and asks Cargo to check just `wind`. You get the same scope
-as `cargo check -p wind` without looking up the package name.
-
-**To check callers too**, add `--dependents`. For example, if you change
-`wind()` to `wind(speed)`, the library can pass on its own. Checking `scene`
-catches the missing argument in its call to `wind()`.
+**With Blink**, pass the file you’re editing to `focus`.
 
 ```sh
-cargo blink focus wind/src/lib.rs --dependents
+cargo blink focus wind/src/lib.rs
 ```
 
-Cargo still checks any dependencies it needs. Pointing `focus` at the workspace’s
-root `Cargo.toml` or `Cargo.lock` selects the whole workspace.
+Blink finds the package that owns the file and asks Cargo to check just
+`wind`. You get the same scope as `cargo check -p wind` without looking up
+the package name.
+
+## Let the app set the speed
+
+Now you want both a breeze and a gust. You change `wind()` to take a speed.
+The library passes its focused check, but `scene` still calls `wind()` with
+no argument. Add `--dependents` to check the caller too.
+
+```sh
+cargo blink focus \
+  wind/src/lib.rs --dependents
+```
+
+This time Rust points to the missing argument in `scene/src/main.rs`.
+Pass in the speed and run the same check again.
+
+```diff
+-let angle = wind();
++let angle = wind(3);
+```
+
+The check passes. When you run the app, one number now controls how far
+the grass bends.
+
+<img src="docs/assets/coast-speed.svg" width="100%" alt="The same butterfly hovers over two views of the coast. With wind(1) the grass stands nearly upright. With wind(3) the gust bends it far to the right.">
 
 ## Install from source
 
@@ -64,6 +92,10 @@ cargo blink clippy --no-deps
 ```
 
 If you use rustup and Clippy is missing, run `rustup component add clippy`.
+
+For a focused check, replace `wind/src/lib.rs` with a file in your project.
+Cargo still checks any dependencies it needs. Pointing `focus` at the workspace’s
+root `Cargo.toml` or `Cargo.lock` selects the whole workspace.
 
 Use `cargo blink --print dev` to see the Cargo command before you build.
 For a machine-readable plan, run `cargo blink --plan dev`.
