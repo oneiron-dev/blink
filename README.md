@@ -6,11 +6,39 @@
   </picture>
 </p>
 
-**Blink** (`cargo-blink`) is a Cargo subcommand for faster Rust rebuilds.
-Give it a file you edited and it can narrow the check to the packages that use it.
-If a build still feels slow, Blink can show you which steps held up the last crate.
+**Blink** (`cargo-blink`) is a subcommand for Cargo, Rust’s standard build tool.
+It can focus a check on the package you edited, tune development builds and
+show you which steps held up a slow build.
 
-[Install](#install-from-source) · [Focus a check](#focus-a-check) · [Read a build timeline](#see-where-build-time-goes)
+[Install](#install-from-source) · [Try it](#try-it-in-a-rust-project) · [Find slow build steps](#see-where-build-time-goes)
+
+<a name="focus-a-check"></a>
+
+## Plain Cargo vs. Blink
+
+Say your app, `scene`, draws a landscape using two libraries, `wind` and `paint`.
+You’ve already checked the workspace. Now you edit `wind/src/lib.rs` to change
+how the grass moves. What gets checked again?
+
+<img src="docs/assets/cargo-vs-blink.svg" width="100%" alt="After an edit to wind, a Cargo workspace check rechecks wind and scene and reuses paint. Blink focus rechecks only wind.">
+
+**With plain Cargo**, `cargo check --workspace` rechecks `wind` and `scene`
+because `scene` calls the code you changed. Cargo reuses the result for `paint`.
+
+**With Blink**, run `cargo blink focus wind/src/lib.rs`. Blink finds the package
+that owns the file and asks Cargo to check just `wind`. You get the same scope
+as `cargo check -p wind` without looking up the package name.
+
+**To check callers too**, add `--dependents`. For example, if you change
+`wind()` to `wind(speed)`, the library can pass on its own. Checking `scene`
+catches the missing argument in its call to `wind()`.
+
+```sh
+cargo blink focus wind/src/lib.rs --dependents
+```
+
+Cargo still checks any dependencies it needs. Pointing `focus` at the workspace’s
+root `Cargo.toml` or `Cargo.lock` selects the whole workspace.
 
 ## Install from source
 
@@ -40,26 +68,6 @@ If you use rustup and Clippy is missing, run `rustup component add clippy`.
 Use `cargo blink --print dev` to see the Cargo command before you build.
 For a machine-readable plan, run `cargo blink --plan dev`.
 
-## Focus a check
-
-Imagine a workspace where `scene` draws a landscape using two libraries.
-You edit `wind/src/lib.rs` to change how the grass moves.
-
-<img src="docs/assets/focus.svg" width="100%" alt="The scene package depends on wind and paint. Only wind has changed.">
-
-```sh
-cargo blink focus wind/src/lib.rs
-cargo blink focus wind/src/lib.rs --dependents
-```
-
-The first command selects `wind`. The second also selects `scene`, so you can
-catch changes that break code using `wind`. Cargo can still check `paint` if
-it needs that dependency to build `scene`.
-
-Blink selects the packages. Cargo and rustc decide which work is still up to date.
-If you point `focus` at the workspace’s root `Cargo.toml` or `Cargo.lock`, Blink checks
-the whole workspace.
-
 ## See where build time goes
 
 ```sh
@@ -67,16 +75,10 @@ cargo blink dev --timings
 cargo blink report target/cargo-timings/cargo-timing.html
 ```
 
-Blink lists the longest compilation steps and traces back from the last one to
-finish. At each step it shows which dependency supplied the last input it needed.
-Here’s a sample timeline for the same three crates, with illustrative timings.
-
-<img src="docs/assets/timings.svg" width="100%" alt="Illustrative build. Paint runs from 0 to 4 s and provides metadata at 1 s. Wind runs from 0 to 3 s and provides metadata at 2 s. Scene runs from 2 to 5 s.">
-
-**What kept `scene` waiting?** In this example, `paint` takes four seconds to compile,
-but its metadata is ready after just one. At two seconds, `wind` supplies the last
-metadata `scene` needs. Cargo starts `scene` while both libraries are still compiling.
-The illustrated build finishes at five seconds.
+The first command builds your project and saves Cargo’s timing report.
+The second lists the slowest steps and works backward from the last crate
+to finish. If `scene` finished last, Blink shows whether it was waiting for
+`wind` or `paint` before it could start.
 
 If you use a custom target directory, pass the HTML path Cargo prints. A fully
 cached build may have no work to report.
