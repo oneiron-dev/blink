@@ -1,13 +1,16 @@
 <a name="blink-cargo-blink"></a>
 <p align="center">
   <picture>
-    <source media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/blink.svg">
-    <img src="docs/assets/blink.webp" width="100%" alt="Blink. Faster Rust rebuilds. A wind spirit in a red scarf skims across the sea and stops to greet a butterfly.">
+    <source media="(prefers-reduced-motion: no-preference)" type="image/avif" srcset="docs/assets/blink-skim.avif">
+    <img src="docs/assets/blink-skim.webp" width="100%" alt="Blink. Faster Rust rebuilds. A wind spirit in a long red scarf skims low over the sea to greet a butterfly.">
   </picture>
 </p>
 
-**Blink** (`cargo-blink`) is a Cargo subcommand for faster Rust rebuilds. It reuses
-compatible build artifacts between edits and shows which crates take the longest to compile.
+**Blink** (`cargo-blink`) is a Cargo subcommand for faster Rust rebuilds.
+Give it a file you edited and it can narrow the check to the packages that use it.
+If a build still feels slow, Blink can show you which steps held up the last crate.
+
+[Install](#install-from-source) · [Focus a check](#focus-a-check) · [Read a build timeline](#see-where-build-time-goes)
 
 ## Install from source
 
@@ -37,6 +40,26 @@ If you use rustup and Clippy is missing, run `rustup component add clippy`.
 Use `cargo blink --print dev` to see the Cargo command before you build.
 For a machine-readable plan, run `cargo blink --plan dev`.
 
+## Focus a check
+
+Imagine a workspace where `scene` draws a landscape using two libraries.
+You edit `wind/src/lib.rs` to change how the grass moves.
+
+<img src="docs/assets/focus.svg" width="100%" alt="The scene package depends on wind and paint. Only wind has changed.">
+
+```sh
+cargo blink focus wind/src/lib.rs
+cargo blink focus wind/src/lib.rs --dependents
+```
+
+The first command selects `wind`. The second also selects `scene`, so you can
+catch changes that break code using `wind`. Cargo can still check `paint` if
+it needs that dependency to build `scene`.
+
+Blink selects the packages. Cargo and rustc decide which work is still up to date.
+If you point `focus` at the workspace’s root `Cargo.toml` or `Cargo.lock`, Blink checks
+the whole workspace.
+
 ## See where build time goes
 
 ```sh
@@ -44,15 +67,25 @@ cargo blink dev --timings
 cargo blink report target/cargo-timings/cargo-timing.html
 ```
 
-The report lists the longest compilation steps and the chain of dependencies
-that finished last. If you use a custom target directory, pass the HTML path
-Cargo prints. A fully cached build may have no work to report.
+Blink lists the longest compilation steps and traces back from the last one to
+finish. At each step it shows which dependency supplied the last input it needed.
+Here’s a sample timeline for the same three crates, with illustrative timings.
+
+<img src="docs/assets/timings.svg" width="100%" alt="Illustrative build. Paint runs from 0 to 4 s and provides metadata at 1 s. Wind runs from 0 to 3 s and provides metadata at 2 s. Scene runs from 2 to 5 s.">
+
+**What kept `scene` waiting?** In this example, `paint` takes four seconds to compile,
+but its metadata is ready after just one. At two seconds, `wind` supplies the last
+metadata `scene` needs. Cargo starts `scene` while both libraries are still compiling.
+The illustrated build finishes at five seconds.
+
+If you use a custom target directory, pass the HTML path Cargo prints. A fully
+cached build may have no work to report.
 
 ## What Blink reuses
 
-Blink checks build flags, environment settings and target paths before it reuses
-artifacts. Clippy has a separate target directory so lint runs can reuse previous
-work without disturbing your development build.
+In a typical Rust workspace, Blink’s `dev`, `check` and `test` commands share an
+incremental build profile. Clippy uses a separate target directory. Blink checks
+the workspace, compiler flags and environment before reusing a saved Clippy target.
 
 <details>
 <summary>What changed in 0.5.0</summary>
