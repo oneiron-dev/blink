@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1080" height="282" viewBox="0 0 1080 282" role="img" aria-labelledby="title desc">
+<title id="title">Time to check one calendar edit in Oneiron</title>
+<desc id="desc">Median elapsed time in 12 warm trials. Cargo workspace, 1,085 ms. Blink focus by file, 275 ms. Cargo by package name, 205 ms. Both shorter checks cover one package.</desc>
+<defs>
+  <linearGradient id="paper" x2="0" y2="1">
+    <stop stop-color="#edf7ff"/><stop offset=".59" stop-color="#fffdf7"/><stop offset="1" stop-color="#fff6e6"/>
+  </linearGradient>
+</defs>
+<rect width="1080" height="282" rx="20" fill="url(#paper)"/>
+<text x="38" y="72" font-size="39" font-weight="690" fill="#0b244b" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif" style="font-variant-numeric:tabular-nums">Full workspace</text>
+<rect x="370" y="36" width="485" height="44" fill="#0b6196" rx="5"/>
+<text x="878" y="72" font-size="40" font-weight="690" fill="#0b244b" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif" style="font-variant-numeric:tabular-nums">1,085 ms</text>
+<text x="38" y="154" font-size="39" font-weight="690" fill="#b3341e" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif" style="font-variant-numeric:tabular-nums">Blink focus</text>
+<rect x="370" y="118" width="122.73" height="44" fill="#b3341e" rx="5"/>
+<text x="515.73" y="154" font-size="40" font-weight="690" fill="#b3341e" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif" style="font-variant-numeric:tabular-nums">275 ms</text>
+<text x="38" y="236" font-size="39" font-weight="690" fill="#0b244b" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif" style="font-variant-numeric:tabular-nums">Cargo -p</text>
+<rect x="370" y="200" width="91.67" height="44" fill="#3e5873" rx="5"/>
+<text x="484.67" y="236" font-size="40" font-weight="690" fill="#0b244b" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif" style="font-variant-numeric:tabular-nums">205 ms</text>
+</svg>

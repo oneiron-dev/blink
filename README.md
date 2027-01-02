@@ -6,11 +6,31 @@
   </picture>
 </p>
 
-**Blink** (`cargo-blink`) is a subcommand for Cargo, Rust’s build tool.
-Point it at a file you edited to check just its package. Blink can also tune
-development builds and show you which steps held up a slow build.
+**Blink** finds the Rust packages you edited and asks Cargo to check them.
 
-[Install](#install-from-source) · [Try it](#try-it-in-a-rust-project) · [Find slow build steps](#see-where-build-time-goes)
+<a name="install-from-source"></a>
+<a name="what-blink-does"></a>
+
+## Try it in a Rust project
+
+With Rust 1.85 or newer, run these commands from your project directory.
+
+```sh
+cargo install --git https://github.com/oneiron-dev/blink --locked
+cargo blink check
+```
+
+After an edit, run **`cargo blink focus`** to check the packages with
+uncommitted Git changes. Add `--dependents` to check their callers too.
+
+In [Oneiron](https://github.com/oneiron-dev/oneiron), focusing on a calendar
+edit took **75% less time** than checking the 186-package workspace.
+
+<img src="docs/assets/oneiron-checks.svg" width="100%" alt="Median wall time in 12 warm trials on Oneiron. Cargo workspace check, 1,085 ms. Blink focus by file, 275 ms. Cargo by package name, 205 ms.">
+
+Medians across 12 warm edits. Both shorter checks covered one package.
+Naming it directly with `cargo check -p` was quickest here.
+[Measurements and setup](docs/check-times.md)
 
 ## Make the grass bend
 
@@ -29,20 +49,20 @@ angle to `paint`, which draws each blade. All three packages share a workspace.
 You’ve already checked the workspace. You edit `wind/src/lib.rs` so `wind()`
 returns a bigger angle. What gets checked again?
 
-<img src="docs/assets/cargo-vs-blink.svg" width="100%" alt="After an edit to wind, a Cargo workspace check rechecks wind and scene and reuses paint. Blink focus rechecks only wind.">
+<img src="docs/assets/check-paths.svg" width="100%" alt="After an edit to wind, a Cargo workspace check rechecks wind and scene and reuses paint. Blink focus rechecks only wind.">
 
 **With plain Cargo**, `cargo check --workspace` rechecks `wind` and its caller,
 `scene`. Cargo reuses the result for `paint` because it hasn’t changed.
 
-**With Blink**, pass the file you’re editing to `focus`.
+**With Blink**, point `focus` at the file you’re editing.
 
 ```sh
 cargo blink focus wind/src/lib.rs
 ```
 
-Blink finds the package that owns the file and asks Cargo to check just
-`wind`. You get the same scope as `cargo check -p wind` without looking up
-the package name.
+Blink asks Cargo to check just `wind`. That gives you the same scope as
+`cargo check -p wind` without looking up the package name. You decide when
+to check `scene`.
 
 ## Let the app set the speed
 
@@ -66,54 +86,57 @@ Pass in the speed and run the same check again.
 The check passes. When you run the app, one number now controls how far
 the grass bends.
 
-<img src="docs/assets/coast-speed.svg" width="100%" alt="The same butterfly hovers over two views of the coast. With wind(1) the grass stands nearly upright. With wind(3) the gust bends it far to the right.">
-
-## Install from source
-
-You’ll need Rust 1.85 or newer.
-
-```sh
-git clone https://github.com/oneiron-dev/blink.git
-cargo install --path ./blink --locked
-```
-
-<a name="what-blink-does"></a>
-
-## Try it in a Rust project
-
-From your crate or workspace, use `check` to type-check an edit and `dev` to build
-without running. Use `test` to run tests or `clippy --no-deps` to lint your code.
-
-```sh
-cargo blink check
-cargo blink dev
-cargo blink test
-cargo blink clippy --no-deps
-```
-
-If you use rustup and Clippy is missing, run `rustup component add clippy`.
-
-For a focused check, replace `wind/src/lib.rs` with a file in your project.
-Cargo still checks any dependencies it needs. Pointing `focus` at the workspace’s
-root `Cargo.toml` or `Cargo.lock` selects the whole workspace.
-
-Use `cargo blink --print dev` to see the Cargo command before you build.
-For a machine-readable plan, run `cargo blink --plan dev`.
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: no-preference)" type="image/avif" srcset="docs/assets/coast-sway.avif">
+    <img src="docs/assets/coast-speed.svg" width="100%" alt="A butterfly hovers over the same coast in two winds. With wind(1) the grass sways gently. With wind(3) a stronger gust bends it far to the right.">
+  </picture>
+</p>
 
 ## See where build time goes
+
+Which library held up `scene`? In this example build, Cargo starts `paint`
+and `wind` together. The circles mark when each library has told Rust enough
+about its types and functions for the app to use it.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: no-preference)" type="image/svg+xml" srcset="docs/assets/build-clock.svg">
+    <img src="docs/assets/build-lanes.svg" width="100%" alt="Illustrative build. Paint and wind start together. Paint provides metadata at 1 second and wind at 2. Scene starts at 2 while both libraries are still compiling, and finishes at 5.">
+  </picture>
+</p>
+
+`paint` takes four seconds to compile but supplies its metadata after one.
+**At two seconds, `wind` supplies the last input `scene` needs.** Cargo can
+start compiling the app while both libraries are still building.
+
+To inspect your own build, save Cargo’s timings and open them with Blink.
 
 ```sh
 cargo blink dev --timings
 cargo blink report target/cargo-timings/cargo-timing.html
 ```
 
-The first command builds your project and saves Cargo’s timing report.
-The second lists the slowest steps and works backward from the last crate
-to finish. If `scene` finished last, Blink shows whether it was waiting for
-`wind` or `paint` before it could start.
+Blink lists the slowest steps and traces the last dependency that let each
+step start, working back from the final crate. If you use a custom target
+directory, pass the HTML path Cargo prints. A fully cached build may have
+no work to report.
 
-If you use a custom target directory, pass the HTML path Cargo prints. A fully
-cached build may have no work to report.
+## More commands
+
+```sh
+cargo blink dev               # Build without running
+cargo blink test              # Run tests
+cargo blink clippy --no-deps  # Lint your code
+```
+
+For a focused check outside Git, pass a file path to `cargo blink focus`.
+Cargo still checks any dependencies it needs. Pointing `focus` at the workspace’s
+root `Cargo.toml` or `Cargo.lock` selects the whole workspace.
+
+Use `cargo blink --print dev` to preview the Cargo command or
+`cargo blink --plan dev` for a machine-readable plan.
+If you use rustup and Clippy is missing, run `rustup component add clippy`.
 
 ## What Blink reuses
 
